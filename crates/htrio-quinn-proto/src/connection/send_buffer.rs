@@ -25,6 +25,11 @@ pub(super) struct SendBuffer {
     acks: RangeSet,
     /// Previously transmitted ranges deemed lost
     retransmits: RangeSet,
+    /// Segment `get` found last
+    ///
+    /// Data is mostly sent in order, so lookups start there rather than walk the whole buffer.
+    /// `ack` keeps its offset at or above the first unacknowledged offset.
+    cursor: Cursor,
 }
 
 impl SendBuffer {
@@ -124,20 +129,35 @@ impl SendBuffer {
     /// in noncontiguous fashion in the send buffer. In this case callers
     /// should call the function again with an incremented start offset to
     /// retrieve more data.
-    pub(super) fn get(&self, offsets: Range<u64>) -> &[u8] {
+    pub(super) fn get(&mut self, offsets: Range<u64>) -> &[u8] {
         let base_offset = self.offset - self.unacked_len as u64;
+        debug_assert!(
+            offsets.start >= base_offset,
+            "acknowledged data requested: {offsets:?}, base {base_offset}"
+        );
+        if offsets.start < base_offset {
+            return &[];
+        }
 
-        let mut segment_offset = base_offset;
-        for segment in self.unacked_segments.iter() {
-            if offsets.start >= segment_offset
-                && offsets.start < segment_offset + segment.len() as u64
-            {
-                let start = (offsets.start - segment_offset) as usize;
-                let end = (offsets.end - segment_offset) as usize;
+        // New data follows the segment found last; retransmits of earlier data walk from the front.
+        let mut cursor = match self.cursor {
+            cursor if cursor.offset <= offsets.start => cursor,
+            _ => Cursor {
+                index: 0,
+                offset: base_offset,
+            },
+        };
+        while let Some(segment) = self.unacked_segments.get(cursor.index) {
+            if offsets.start < cursor.offset + segment.len() as u64 {
+                self.cursor = cursor;
+                let segment = &self.unacked_segments[cursor.index];
+                let start = (offsets.start - cursor.offset) as usize;
+                let end = (offsets.end - cursor.offset) as usize;
 
                 return &segment[start..end.min(segment.len())];
             }
-            segment_offset += segment.len() as u64;
+            cursor.offset += segment.len() as u64;
+            cursor.index += 1;
         }
 
         &[]
@@ -156,6 +176,7 @@ impl SendBuffer {
                 to_advance -= front.len();
                 self.unacked_segments.pop_front();
                 self.front_trimmed = 0;
+                self.cursor.index = self.cursor.index.saturating_sub(1);
 
                 if self.unacked_segments.len() * 4 < self.unacked_segments.capacity() {
                     self.unacked_segments.shrink_to_fit();
@@ -165,6 +186,9 @@ impl SendBuffer {
                 self.front_trimmed += to_advance;
                 to_advance = 0;
             }
+        }
+        if self.cursor.index == 0 {
+            self.cursor.offset = self.offset - self.unacked_len as u64;
         }
     }
 
@@ -212,6 +236,15 @@ impl SendBuffer {
     }
 }
 
+/// Position of a segment in `SendBuffer::unacked_segments`.
+#[derive(Default, Debug, Clone, Copy)]
+struct Cursor {
+    /// Index in `unacked_segments`.
+    index: usize,
+    /// Stream offset of the segment's first byte.
+    offset: u64,
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -244,6 +277,42 @@ mod tests {
         println!(
             "{{\"benchmark\":\"send_buffer_in_order_ack\",\"acks\":{ACKS},\"chunk_len\":{CHUNK_LEN},\"median_ns\":{median_ns},\"ns_per_ack\":{:.2},\"checksum\":{checksum}}}",
             median_ns as f64 / ACKS as f64
+        );
+    }
+
+    #[test]
+    #[ignore = "microbenchmark; run in release mode with a single test thread"]
+    fn sequential_get_benchmark() {
+        const SEGMENTS: usize = 1024;
+        const SEGMENT_LEN: usize = 1200;
+        const ROUNDS: usize = 32;
+        const SAMPLES: usize = 11;
+
+        let mut buf = SendBuffer::new();
+        let segment = Bytes::from(vec![0x5a; SEGMENT_LEN]);
+        for _ in 0..SEGMENTS {
+            buf.write(segment.clone());
+        }
+
+        let mut samples = Vec::with_capacity(SAMPLES);
+        let mut checksum = 0_u64;
+        for _ in 0..SAMPLES {
+            let started = std::time::Instant::now();
+            for _ in 0..ROUNDS {
+                for index in 0..SEGMENTS {
+                    let start = std::hint::black_box((index * SEGMENT_LEN) as u64);
+                    let data = std::hint::black_box(buf.get(start..start + SEGMENT_LEN as u64));
+                    checksum = checksum.wrapping_add(std::hint::black_box(data[0] as u64));
+                }
+            }
+            samples.push(started.elapsed().as_nanos() as u64);
+        }
+        samples.sort_unstable();
+        let median_ns = samples[SAMPLES / 2];
+        let lookups = (SEGMENTS * ROUNDS) as u64;
+        println!(
+            "{{\"benchmark\":\"send_buffer_sequential_get\",\"segments\":{SEGMENTS},\"segment_len\":{SEGMENT_LEN},\"lookups\":{lookups},\"median_ns\":{median_ns},\"ns_per_lookup\":{:.2},\"checksum\":{checksum}}}",
+            median_ns as f64 / lookups as f64
         );
     }
 
@@ -396,6 +465,28 @@ mod tests {
     }
 
     #[test]
+    fn get_across_acks_and_retransmits() {
+        let mut buf = SendBuffer::new();
+        for segment in [&b"abc"[..], b"def", b"ghi", b"jkl"] {
+            buf.write(segment.into());
+        }
+        assert_eq!(buf.poll_transmit(64), (0..12, true));
+
+        assert_eq!(buf.get(7..12), b"hi");
+        assert_eq!(buf.get(1..12), b"bc");
+        assert_eq!(buf.get(10..12), b"kl");
+
+        buf.ack(0..4);
+        assert_eq!(buf.get(10..12), b"kl");
+        assert_eq!(buf.get(4..12), b"ef");
+
+        buf.ack(4..10);
+        assert_eq!(buf.get(10..12), b"kl");
+        buf.ack(10..11);
+        assert_eq!(buf.get(11..12), b"l");
+    }
+
+    #[test]
     fn retransmit() {
         let mut buf = SendBuffer::new();
         const MSG: &[u8] = b"Hello, world with extra data!";
@@ -449,7 +540,7 @@ mod tests {
                 buf.write(Bytes::copy_from_slice(&data[written..written + len]));
                 written += len;
             }
-            let read = |buf: &SendBuffer, range: Range<u64>| {
+            let read = |buf: &mut SendBuffer, range: Range<u64>| {
                 let mut start = range.start;
                 let mut out = Vec::new();
                 while start < range.end {
@@ -462,13 +553,13 @@ mod tests {
             };
             let ahead = (acked + round * 31 % 150).min(written);
             assert_eq!(
-                read(&buf, acked as u64..ahead as u64),
+                read(&mut buf, acked as u64..ahead as u64),
                 &data[acked..ahead],
                 "round {round}: from the front"
             );
             let back = acked + (ahead - acked) / 3;
             assert_eq!(
-                read(&buf, back as u64..ahead as u64),
+                read(&mut buf, back as u64..ahead as u64),
                 &data[back..ahead],
                 "round {round}: behind the last lookup"
             );
