@@ -9,7 +9,7 @@
 mod local_tls;
 
 use std::net::Ipv4Addr;
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -763,9 +763,39 @@ async fn native_tls_alpn_still_negotiates_http2_when_http3_is_compiled() {
 
 #[tokio::test]
 async fn rotates_failed_alternatives_without_dispatching_a_second_body() {
-    let closed = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
-    let bad_port = closed.local_addr().unwrap().port();
-    drop(closed);
+    // Reject the first alternative with an immediate QUIC CONNECTION_REFUSED instead
+    // of waiting on a connect timeout so the rotation does not race the 250 ms TCP
+    // fallback under heavy test concurrency.
+    let bad_identity = rcgen::generate_simple_self_signed(vec!["origin.test".to_string()]).unwrap();
+    let bad_cert = bad_identity.cert.der().clone();
+    let bad_key = rustls::pki_types::PrivateKeyDer::from(
+        rustls::pki_types::PrivatePkcs8KeyDer::from(bad_identity.signing_key.serialize_der()),
+    );
+    let mut bad_tls = rustls::ServerConfig::builder_with_provider(Arc::new(
+        rustls::crypto::aws_lc_rs::default_provider(),
+    ))
+    .with_protocol_versions(&[&rustls::version::TLS13])
+    .unwrap()
+    .with_no_client_auth()
+    .with_single_cert(vec![bad_cert], bad_key)
+    .unwrap();
+    bad_tls.alpn_protocols = vec![b"h3".to_vec()];
+    let bad_quic = quinn::ServerConfig::with_crypto(Arc::new(
+        quinn::crypto::rustls::QuicServerConfig::try_from(bad_tls).unwrap(),
+    ));
+    let bad_endpoint = quinn::Endpoint::server(bad_quic, "127.0.0.1:0".parse().unwrap()).unwrap();
+    let bad_port = bad_endpoint.local_addr().unwrap().port();
+    let refused = Arc::new(AtomicBool::new(false));
+    let bad_task = {
+        let refused = refused.clone();
+        tokio::spawn(async move {
+            while let Some(incoming) = bad_endpoint.accept().await {
+                refused.store(true, Ordering::SeqCst);
+                incoming.refuse();
+            }
+        })
+    };
+
     let server = LocalServer::new(move |request, port| {
         if request.uri().path() == "/seed" {
             Response::builder()
@@ -780,11 +810,7 @@ async fn rotates_failed_alternatives_without_dispatching_a_second_body() {
         }
     })
     .await;
-    let client = server
-        .client_builder()
-        .http3_connect_timeout(Duration::from_millis(100))
-        .build()
-        .unwrap();
+    let client = server.client_builder().build().unwrap();
     client
         .get(server.url("/seed"))
         .send()
@@ -803,14 +829,21 @@ async fn rotates_failed_alternatives_without_dispatching_a_second_body() {
         .unwrap();
     assert_eq!(response.version(), Version::HTTP_3);
     assert_eq!(response.text().await.unwrap(), "once");
-    assert_eq!(
-        server
-            .requests()
-            .iter()
-            .filter(|request| request.method() == "POST")
-            .count(),
-        1
+    let requests = server.requests();
+    let posts: Vec<_> = requests
+        .iter()
+        .filter(|request| request.method() == "POST")
+        .collect();
+    assert!(
+        refused.load(Ordering::SeqCst),
+        "first alternative should have received and refused the QUIC Initial"
     );
+    assert_eq!(posts.len(), 1);
+    assert_eq!(
+        posts[0].headers()["alt-used"],
+        format!("alternative.test:{}", server.quic_addr.port())
+    );
+    bad_task.abort();
 }
 
 #[tokio::test]
