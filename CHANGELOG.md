@@ -1,5 +1,45 @@
 # Changelog
 
+## 0.5.1 - 2026-11-29
+
+### Fixes
+
+- Require `cookie >= 0.18.3` for `RUSTSEC-2026-0594`, document security reporting
+  in `SECURITY.md`, and extend Dependabot coverage to the fuzz workspace. ([#20])
+- Reject `STREAM` `FIN` offsets below the stream's received high-water mark with
+  `FINAL_SIZE_ERROR`, and avoid double-counting connection flow-control credit on
+  repeated `RESET_STREAM` frames. ([#26])
+- Replace the incomplete 0-RTT frame deny-list with an exhaustive RFC 9000
+  allow-list, allow `CONNECTION_CLOSE` frames in 0-RTT packets, and record the
+  offending frame type on `PROTOCOL_VIOLATION`. ([#27])
+- Run post-packet state transitions after processing a server's first `Initial`
+  packet so an immediate `CONNECTION_CLOSE` arms the close timer and drains the
+  connection. ([#28])
+
+### Performance
+
+- Cache the last lookup position in QUIC `SendBuffer` so sequential packetization
+  avoids rescanning `unacked_segments` from the front. ([#29])
+- Fast-path in-order QUIC `SendBuffer` acknowledgements when no out-of-order ACK
+  range is pending, bypassing `RangeSet` bookkeeping. ([#30])
+
+### Qualification and maintenance
+
+- Add BBRv3 sampler and path-validation regression tests along with a portable
+  Docker `netem` BBR network lab. ([#24], [#25])
+- Update GitHub Actions workflow pins and development dependencies (`env_logger`,
+  `criterion`). ([#21], [#22], [#23])
+
+### Dependencies
+
+- Require `htrio-quinn >= 0.11.17`, which requires
+  `htrio-quinn-proto >= 0.11.24`, so registry consumers receive the QUIC protocol
+  fixes and send-buffer optimizations.
+- Update `base64` to 0.23. ([#16])
+- The HTTP/3 packages (`htrio-h3` 0.0.9, `htrio-h3-datagram` 0.0.3,
+  `htrio-h3-quinn` 0.0.11), `htrio-quinn-udp` (0.5.16), and the minimum supported
+  Rust version (1.89) remain unchanged.
+
 ## 0.5.0 - 2026-11-23
 
 ### Features
@@ -123,6 +163,18 @@
 [#8]: https://github.com/nowledge-co/htrio/pull/8
 [#10]: https://github.com/nowledge-co/htrio/pull/10
 [#12]: https://github.com/nowledge-co/htrio/pull/12
+[#16]: https://github.com/nowledge-co/htrio/pull/16
+[#20]: https://github.com/nowledge-co/htrio/pull/20
+[#21]: https://github.com/nowledge-co/htrio/pull/21
+[#22]: https://github.com/nowledge-co/htrio/pull/22
+[#23]: https://github.com/nowledge-co/htrio/pull/23
+[#24]: https://github.com/nowledge-co/htrio/pull/24
+[#25]: https://github.com/nowledge-co/htrio/pull/25
+[#26]: https://github.com/nowledge-co/htrio/pull/26
+[#27]: https://github.com/nowledge-co/htrio/pull/27
+[#28]: https://github.com/nowledge-co/htrio/pull/28
+[#29]: https://github.com/nowledge-co/htrio/pull/29
+[#30]: https://github.com/nowledge-co/htrio/pull/30
 
 ## 0.1.0 - 2026-11-11
 
