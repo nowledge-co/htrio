@@ -551,7 +551,8 @@ impl ClientBuilder {
                  coalescing,
                  local_address,
                  http_version_pref: &HttpVersionPref| {
-                    let mut transport_config = quic_transport_config.unwrap_or_default();
+                    let mut transport_config =
+                        quic_transport_config.unwrap_or_else(default_quic_transport_config);
 
                     if let Some(max_idle_timeout) = quic_max_idle_timeout {
                         transport_config.max_idle_timeout(Some(
@@ -572,21 +573,8 @@ impl ClientBuilder {
                     }
 
                     if let Some(algorithm) = quic_congestion_control {
-                        use crate::http3::CongestionControl;
-
-                        let factory: Arc<dyn quinn::congestion::ControllerFactory + Send + Sync> =
-                            match algorithm {
-                                CongestionControl::Cubic => {
-                                    Arc::new(quinn::congestion::CubicConfig::default())
-                                }
-                                CongestionControl::Bbr1 => {
-                                    Arc::new(quinn::congestion::BbrConfig::default())
-                                }
-                                CongestionControl::Bbr3 => {
-                                    Arc::new(quinn::congestion::Bbr3Config::default())
-                                }
-                            };
-                        transport_config.congestion_controller_factory(factory);
+                        transport_config
+                            .congestion_controller_factory(quic_congestion_factory(algorithm));
                     }
 
                     let mut h3_client_config = H3ClientConfig {
@@ -2559,7 +2547,9 @@ impl ClientBuilder {
 
     /// Supply native QUIC settings, including keepalive and optional qlog output.
     ///
-    /// Dedicated `http3_*` window and timeout setters override this base config.
+    /// Dedicated `http3_*` window, timeout, and congestion control setters override
+    /// this base config. When no custom [`TransportConfig`] is supplied, `htrio`
+    /// defaults to [`CongestionControl::Bbr3`](crate::http3::CongestionControl::Bbr3).
     /// Enable `http3-qlog` to configure a `QlogStream`. Capture is application-owned
     /// and disabled by default.
     #[cfg(feature = "http3")]
@@ -2576,7 +2566,7 @@ impl ClientBuilder {
     pub fn http3_keep_alive_interval(mut self, interval: Option<Duration>) -> ClientBuilder {
         self.config
             .quic_transport_config
-            .get_or_insert_with(Default::default)
+            .get_or_insert_with(default_quic_transport_config)
             .keep_alive_interval(interval);
         self
     }
@@ -2595,7 +2585,7 @@ impl ClientBuilder {
 
     /// Select the congestion control algorithm used by HTTP/3 QUIC connections.
     ///
-    /// This overrides both the default CUBIC controller and any controller in a
+    /// This overrides both the default BBRv3 controller and any controller in a
     /// custom [`TransportConfig`].
     #[cfg(feature = "http3")]
     #[cfg_attr(docsrs, doc(cfg(feature = "http3")))]
@@ -2607,13 +2597,13 @@ impl ClientBuilder {
         self
     }
 
-    /// Override the default congestion control algorithm to use experimental [BBRv3].
+    /// Select the [BBRv3] congestion control algorithm for HTTP/3 QUIC connections.
     ///
-    /// The current default congestion control algorithm is [CUBIC]. This method overrides the
-    /// default.
+    /// [BBRv3] is already the default for `htrio` HTTP/3 clients. This method
+    /// remains available as a compatibility shortcut and overrides any controller
+    /// in a custom [`TransportConfig`].
     ///
     /// [BBRv3]: https://datatracker.ietf.org/doc/html/draft-ietf-ccwg-bbr
-    /// [CUBIC]: https://datatracker.ietf.org/doc/html/rfc8312
     #[cfg(feature = "http3")]
     #[cfg_attr(docsrs, doc(cfg(feature = "http3")))]
     pub fn http3_congestion_bbr(self) -> ClientBuilder {
@@ -3431,9 +3421,54 @@ impl fmt::Debug for Pending {
     }
 }
 
+#[cfg(feature = "http3")]
+fn quic_congestion_factory(
+    algorithm: crate::http3::CongestionControl,
+) -> Arc<dyn quinn::congestion::ControllerFactory + Send + Sync> {
+    use crate::http3::CongestionControl;
+
+    match algorithm {
+        CongestionControl::Cubic => Arc::new(quinn::congestion::CubicConfig::default()),
+        CongestionControl::Bbr1 => Arc::new(quinn::congestion::BbrConfig::default()),
+        CongestionControl::Bbr3 => Arc::new(quinn::congestion::Bbr3Config::default()),
+    }
+}
+
+#[cfg(feature = "http3")]
+fn default_quic_transport_config() -> TransportConfig {
+    let mut transport_config = TransportConfig::default();
+    transport_config.congestion_controller_factory(quic_congestion_factory(
+        crate::http3::CongestionControl::default(),
+    ));
+    transport_config
+}
+
 #[cfg(test)]
 mod tests {
     #![cfg(not(feature = "rustls-no-provider"))]
+
+    #[cfg(feature = "http3")]
+    #[test]
+    fn default_http3_congestion_control_is_bbr3() {
+        use crate::http3::CongestionControl;
+        use std::time::Instant;
+
+        assert_eq!(CongestionControl::default(), CongestionControl::Bbr3);
+
+        let now = Instant::now();
+        assert!(super::quic_congestion_factory(CongestionControl::default())
+            .build(now, 1200)
+            .into_any()
+            .is::<quinn::congestion::Bbr3>());
+        assert!(super::quic_congestion_factory(CongestionControl::Cubic)
+            .build(now, 1200)
+            .into_any()
+            .is::<quinn::congestion::Cubic>());
+        assert!(super::quic_congestion_factory(CongestionControl::Bbr1)
+            .build(now, 1200)
+            .into_any()
+            .is::<quinn::congestion::Bbr>());
+    }
 
     #[tokio::test]
     async fn execute_request_rejects_invalid_urls() {

@@ -15,17 +15,18 @@ pub use quinn::{QlogConfig, QlogStream};
 
 /// Congestion control algorithm for HTTP/3 QUIC connections.
 ///
-/// The default remains [`Cubic`](Self::Cubic). BBR variants are available for
-/// applications that have qualified them against their own paths and traffic.
+/// [`Bbr3`](Self::Bbr3) is enabled by default for `htrio` HTTP/3 clients.
+/// [`Cubic`](Self::Cubic) and [`Bbr1`](Self::Bbr1) remain available through
+/// [`ClientBuilder::http3_congestion_control`](crate::ClientBuilder::http3_congestion_control).
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 #[non_exhaustive]
 pub enum CongestionControl {
     /// CUBIC congestion control (RFC 9438).
-    #[default]
     Cubic,
     /// The original BBR implementation retained for compatibility testing.
     Bbr1,
-    /// Experimental BBRv3 congestion control.
+    /// BBRv3 congestion control (default).
+    #[default]
     Bbr3,
 }
 

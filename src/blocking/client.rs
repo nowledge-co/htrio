@@ -655,6 +655,9 @@ impl ClientBuilder {
     }
 
     /// Select the congestion control algorithm used by HTTP/3 QUIC connections.
+    ///
+    /// This overrides both the default BBRv3 controller and any controller in a
+    /// custom [`TransportConfig`](crate::http3::TransportConfig).
     #[cfg(feature = "http3")]
     #[cfg_attr(docsrs, doc(cfg(feature = "http3")))]
     pub fn http3_congestion_control(
@@ -664,13 +667,13 @@ impl ClientBuilder {
         self.with_inner(|inner| inner.http3_congestion_control(algorithm))
     }
 
-    /// Override the default congestion control algorithm to use experimental [BBRv3].
+    /// Select the [BBRv3] congestion control algorithm for HTTP/3 QUIC connections.
     ///
-    /// The current default congestion control algorithm is [CUBIC]. This method overrides the
-    /// default.
+    /// [BBRv3] is already the default for `htrio` HTTP/3 clients. This method
+    /// remains available as a compatibility shortcut and overrides any controller
+    /// in a custom [`TransportConfig`](crate::http3::TransportConfig).
     ///
     /// [BBRv3]: https://datatracker.ietf.org/doc/html/draft-ietf-ccwg-bbr
-    /// [CUBIC]: https://datatracker.ietf.org/doc/html/rfc8312
     #[cfg(feature = "http3")]
     #[cfg_attr(docsrs, doc(cfg(feature = "http3")))]
     pub fn http3_congestion_bbr(self) -> ClientBuilder {
