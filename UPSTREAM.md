@@ -60,7 +60,7 @@ connection availability checks, and upload cancellation notification. The Quinn
 adapter owns receive streams during pending reads. All local crates retain
 upstream licenses and revision metadata and are committed with htrio.
 
-The transport is vendored as `htrio-quinn` 0.11.16, `htrio-quinn-proto` 0.11.23,
+The transport is vendored as `htrio-quinn` 0.11.17, `htrio-quinn-proto` 0.11.24,
 and `htrio-quinn-udp` 0.5.16. Each package records its exact upstream revision in
 `UPSTREAM.md`; all internal dependencies use sibling paths. Quinn exposes a
 cancellation-safe chunk polling method for the HTTP/3 adapter.
