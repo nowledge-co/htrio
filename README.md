@@ -68,8 +68,10 @@ explicit store; enabling the Cargo feature alone does not enable storage.
 
 Default features include `rustls`, `http2`, `http3`, `charset`, `system-proxy`,
 `json`, `query`, `form`, `multipart`, `cookies`, `stream`, `gzip`, `brotli`,
-`deflate`, and `zstd`. `blocking`, `socks`, `native-tls`, and `hickory-dns`
-are opt-in. For a smaller build, disable defaults and select features explicitly:
+`deflate`, and `zstd`. `blocking`, `socks`, `native-tls`, `hickory-dns`,
+`http3-qlog`, and `http3-apple-fast-datapath` (opt-in batched `sendmsg_x`/`recvmsg_x`
+UDP I/O on Apple platforms; uses private Apple syscalls so keep disabled for App Store
+builds) are opt-in. For a smaller build, disable defaults and select features explicitly:
 
 ```toml
 htrio = { version = "0.5.1", default-features = false, features = ["rustls", "http2", "json", "stream"] }
