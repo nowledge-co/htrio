@@ -60,7 +60,7 @@ pub(crate) struct RouteProbe {
 }
 impl Drop for RouteProbe {
     fn drop(&mut self) {
-        let mut health = self.health.lock().unwrap();
+        let mut health = self.health.lock().unwrap_or_else(|e| e.into_inner());
         if health.generation == self.generation {
             health.probes.remove(&self.key);
         }
@@ -104,36 +104,53 @@ impl H3Client {
             key.2 = alternative.authority;
         }
         key.3 = proxy.map(pool::ProxyKey::new);
-        if let Some(mut client) = self.pool.try_pool(&key) {
-            if (!requires_ech || client.info.uses_ech())
-                && (allow_early || client.info.early.accepted().await)
-            {
-                trace!("getting HTTP/3 client from pool with key {key:?}");
-                return Ok(client);
-            }
-            self.pool.remove(&key);
-        }
-        if let Some(client) = self.try_coalesce(origin, &key, requires_ech) {
-            return Ok(client);
-        }
-        let lock = match self.pool.connecting(&key) {
-            pool::Connecting::InProgress(waiter) => {
-                let client = waiter
-                    .receive()
-                    .await
-                    .ok_or("failed to establish HTTP/3 connection")?;
-                if requires_ech && !client.info.uses_ech() {
-                    return Err("selected ECH route requires a new encrypted handshake".into());
+        let mut retried_after_cancel = false;
+        let lock = loop {
+            if let Some(mut client) = self.pool.try_pool(&key) {
+                if (!requires_ech || client.info.uses_ech())
+                    && (allow_early || client.info.early.accepted().await)
+                {
+                    trace!("getting HTTP/3 client from pool with key {key:?}");
+                    return Ok(client);
                 }
+                self.pool.remove(&key);
+            }
+            if let Some(client) = self.try_coalesce(origin, &key, requires_ech) {
                 return Ok(client);
             }
-            pool::Connecting::Acquired(lock) => lock,
+            match self.pool.connecting(&key) {
+                pool::Connecting::InProgress(waiter) => match waiter.receive().await {
+                    pool::ConnectingWaitResult::Connected(client) => {
+                        if requires_ech && !client.info.uses_ech() {
+                            return Err(
+                                "selected ECH route requires a new encrypted handshake".into()
+                            );
+                        }
+                        return Ok(client);
+                    }
+                    pool::ConnectingWaitResult::Failed => {
+                        return Err("failed to establish HTTP/3 connection".into());
+                    }
+                    pool::ConnectingWaitResult::Cancelled if !retried_after_cancel => {
+                        retried_after_cancel = true;
+                        continue;
+                    }
+                    pool::ConnectingWaitResult::Cancelled => {
+                        return Err("failed to establish HTTP/3 connection".into());
+                    }
+                },
+                pool::Connecting::Acquired(lock) => break lock,
+            }
         };
         let started = std::time::Instant::now();
-        let generation = self.health.lock().unwrap().generation;
+        let generation = self
+            .health
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .generation;
         let direct = proxy.is_none();
         let destination = pool::domain_as_uri(key.clone());
-        let established = self
+        let established = match self
             .connector
             .connect(
                 destination,
@@ -145,9 +162,16 @@ impl H3Client {
                 allow_early,
                 deadline,
             )
-            .await?;
+            .await
         {
-            let mut health = self.health.lock().unwrap();
+            Ok(established) => established,
+            Err(error) => {
+                lock.fail();
+                return Err(error);
+            }
+        };
+        {
+            let mut health = self.health.lock().unwrap_or_else(|e| e.into_inner());
             if health.generation == generation {
                 health.failed.remove(&key);
             }
@@ -171,7 +195,7 @@ impl H3Client {
             return None;
         }
         let may_coalesce = {
-            let health = self.health.lock().unwrap();
+            let health = self.health.lock().unwrap_or_else(|e| e.into_inner());
             health.coalescing_rejected.len() < 256 && !health.coalescing_rejected.contains(key)
         };
         if may_coalesce {
@@ -221,13 +245,13 @@ impl H3Client {
             let distance = generation.wrapping_sub(current);
             distance != 0 && distance < (1_u64 << 63)
         };
-        if !is_newer(self.health.lock().unwrap().generation) {
+        if !is_newer(self.health.lock().unwrap_or_else(|e| e.into_inner()).generation) {
             return false;
         }
         // Resolver hooks are application code and may inspect client statistics.
         // Never invoke them while holding a pool or route-health lock.
         self.connector.clear_dns_cache();
-        let mut health = self.health.lock().unwrap();
+        let mut health = self.health.lock().unwrap_or_else(|e| e.into_inner());
         // A concurrent notification may have already installed a newer network.
         if is_newer(health.generation) {
             health.generation = generation;
@@ -273,7 +297,7 @@ impl H3Client {
         };
         key.2 = alternative;
         key.3 = proxy.map(pool::ProxyKey::new);
-        let mut health = self.health.lock().unwrap();
+        let mut health = self.health.lock().unwrap_or_else(|e| e.into_inner());
         if health.failed.len() >= 256 {
             health
                 .failed
@@ -294,7 +318,7 @@ impl H3Client {
 
     pub(crate) fn pool_stats(&self) -> crate::http3::PoolStats {
         let mut stats = self.pool.stats();
-        let health = self.health.lock().unwrap();
+        let health = self.health.lock().unwrap_or_else(|e| e.into_inner());
         stats.probing = health.probes.len();
         stats.broken_routes = health
             .failed
@@ -318,7 +342,7 @@ impl H3Client {
         let mut key = pool::extract_domain(origin).ok()?;
         key.2 = alternative;
         key.3 = proxy.map(pool::ProxyKey::new);
-        let mut health = self.health.lock().unwrap();
+        let mut health = self.health.lock().unwrap_or_else(|e| e.into_inner());
         if health.generation != generation
             || health.probes.len() >= 64
             || !health.probes.insert(key.clone())
@@ -337,7 +361,7 @@ impl H3Client {
     }
 
     pub(crate) fn reject_connection(&self, connection: &PoolClient) {
-        let mut health = self.health.lock().unwrap();
+        let mut health = self.health.lock().unwrap_or_else(|e| e.into_inner());
         if health.coalescing_rejected.len() < 256 {
             health.coalescing_rejected.insert(connection.key.clone());
         }
@@ -353,7 +377,7 @@ impl H3Client {
         if let Ok(mut key) = pool::extract_domain(origin) {
             key.2 = alternative.clone();
             key.3 = proxy.map(pool::ProxyKey::new);
-            let mut health = self.health.lock().unwrap();
+            let mut health = self.health.lock().unwrap_or_else(|e| e.into_inner());
             if health.coalescing_rejected.len() < 256 {
                 health.coalescing_rejected.insert(key);
             }

@@ -179,9 +179,10 @@ impl SocksSocket {
             }
             Target::Domain(host, port) => resolve_host(resolver, &host, Some(port), port).await?,
         };
+        let local_is_ipv4 = io.local_addr()?.is_ipv4();
         let relay = relay_addresses
             .into_iter()
-            .find(|address| address.is_ipv4() == io.local_addr().unwrap().is_ipv4())
+            .find(|address| address.is_ipv4() == local_is_ipv4)
             .ok_or("SOCKS5 relay has no compatible address")?;
         // A connected UDP socket discards packets from any source but this relay.
         io.connect(relay).await?;
@@ -354,7 +355,10 @@ impl AsyncUdpSocket for SocksSocket {
         if buffers.is_empty() || metadata.is_empty() {
             return Poll::Ready(Ok(0));
         }
-        let mut bytes = self.receive_buffer.lock().unwrap();
+        let mut bytes = self
+            .receive_buffer
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         for _ in 0..32 {
             let mut buffer = ReadBuf::new(&mut bytes);
             ready!(self.io.poll_recv(cx, &mut buffer))?;

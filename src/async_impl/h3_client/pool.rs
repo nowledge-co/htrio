@@ -74,11 +74,27 @@ struct ConnectingLockInner {
 /// time. The lock is automatically released when dropped.
 pub struct ConnectingLock(Option<ConnectingLockInner>);
 
+#[derive(Clone)]
+enum ConnectingOutcome {
+    Pending,
+    Connected(PoolClient),
+    Failed,
+}
+
+/// Outcome observed by a subscriber waiting on an in-progress connection attempt.
+pub enum ConnectingWaitResult {
+    /// The lock holder succeeded and published a reusable client.
+    Connected(PoolClient),
+    /// The lock holder explicitly failed to establish a connection.
+    Failed,
+    /// The lock holder was cancelled (dropped) or invalidated before completing.
+    Cancelled,
+}
+
 /// A waiter that allows subscribers to receive updates when a new connection is
-/// established or when the connection attempt fails. For example, when
-/// connection lock is dropped due to an error.
+/// established or when the connection attempt fails or is cancelled.
 pub struct ConnectingWaiter {
-    receiver: watch::Receiver<Option<PoolClient>>,
+    receiver: watch::Receiver<ConnectingOutcome>,
 }
 
 pub enum Connecting {
@@ -99,6 +115,23 @@ impl ConnectingLock {
         }))
     }
 
+    /// Notify waiters that this connection attempt explicitly failed and release the lock.
+    pub fn fail(mut self) {
+        if let Some(ConnectingLockInner {
+            key,
+            pool,
+            generation,
+        }) = self.0.take()
+        {
+            let mut pool = pool.lock().unwrap_or_else(|e| e.into_inner());
+            if pool.generation == generation {
+                if let Some(notifier) = pool.connecting.remove(&key) {
+                    let _ = notifier.send(ConnectingOutcome::Failed);
+                }
+            }
+        }
+    }
+
     /// Forget the lock and return corresponding Key
     fn forget(mut self) -> (Key, u64) {
         // Unwrap is safe because the Option can be None only after dropping the
@@ -116,7 +149,7 @@ impl Drop for ConnectingLock {
             generation,
         }) = self.0.take()
         {
-            let mut pool = pool.lock().unwrap();
+            let mut pool = pool.lock().unwrap_or_else(|e| e.into_inner());
             if pool.generation == generation {
                 pool.connecting.remove(&key);
             }
@@ -126,11 +159,20 @@ impl Drop for ConnectingLock {
 }
 
 impl ConnectingWaiter {
-    pub async fn receive(mut self) -> Option<PoolClient> {
-        match self.receiver.wait_for(Option::is_some).await {
-            // unwrap because we already checked that option is Some
-            Ok(ok) => Some(ok.as_ref().unwrap().to_owned()),
-            Err(_) => None,
+    pub async fn receive(mut self) -> ConnectingWaitResult {
+        match self
+            .receiver
+            .wait_for(|outcome| !matches!(outcome, ConnectingOutcome::Pending))
+            .await
+        {
+            Ok(outcome) => match &*outcome {
+                ConnectingOutcome::Connected(client) => {
+                    ConnectingWaitResult::Connected(client.clone())
+                }
+                ConnectingOutcome::Failed => ConnectingWaitResult::Failed,
+                ConnectingOutcome::Pending => ConnectingWaitResult::Cancelled,
+            },
+            Err(_) => ConnectingWaitResult::Cancelled,
         }
     }
 }
@@ -149,14 +191,14 @@ impl Pool {
 
     /// Coalesce handshakes for the same origin, destination, and proxy identity.
     pub fn connecting(&self, key: &Key) -> Connecting {
-        let mut inner = self.inner.lock().unwrap();
+        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
 
         if let Some(sender) = inner.connecting.get(key) {
             Connecting::InProgress(ConnectingWaiter {
                 receiver: sender.subscribe(),
             })
         } else {
-            let (tx, _) = watch::channel(None);
+            let (tx, _) = watch::channel(ConnectingOutcome::Pending);
             inner.connecting.insert(key.clone(), tx);
             Connecting::Acquired(ConnectingLock::new(
                 key.clone(),
@@ -167,14 +209,22 @@ impl Pool {
     }
 
     pub fn try_pool(&self, key: &Key) -> Option<PoolClient> {
-        let mut inner = self.inner.lock().unwrap();
+        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         let timeout = inner.timeout;
-        let conn = inner.idle_conns.get_mut(key)?;
+        let Some(conn) = inner.idle_conns.get_mut(key) else {
+            if inner.idle_conns.len() > 16 {
+                inner.prune_invalid();
+            }
+            return None;
+        };
         // We check first if the connection is still valid
         // and if not, we remove it from the pool.
         if conn.is_invalid() {
             trace!("pooled HTTP/3 connection is invalid so removing it...");
             inner.idle_conns.remove(key);
+            if inner.idle_conns.len() > 16 {
+                inner.prune_invalid();
+            }
             return None;
         }
 
@@ -182,6 +232,9 @@ impl Pool {
             if Instant::now().saturating_duration_since(conn.idle_timeout) > duration {
                 trace!("pooled connection expired");
                 inner.idle_conns.remove(key);
+                if inner.idle_conns.len() > 16 {
+                    inner.prune_invalid();
+                }
                 return None;
             }
         }
@@ -190,7 +243,7 @@ impl Pool {
     }
 
     pub fn coalescing_candidates(&self, key: &Key) -> Vec<(Key, PoolClient)> {
-        let inner = self.inner.lock().unwrap();
+        let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         inner
             .idle_conns
             .iter()
@@ -209,7 +262,7 @@ impl Pool {
     }
 
     pub fn alias(&self, key: Key, existing: &Key) -> Option<PoolClient> {
-        let mut inner = self.inner.lock().unwrap();
+        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         let mut connection = inner.idle_conns.get(existing)?.clone();
         if connection.is_invalid() {
             return None;
@@ -223,7 +276,7 @@ impl Pool {
     }
 
     pub fn stats(&self) -> crate::http3::PoolStats {
-        let inner = self.inner.lock().unwrap();
+        let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         let available = inner
             .idle_conns
             .values()
@@ -238,14 +291,18 @@ impl Pool {
     }
 
     pub fn clear(&self) {
-        let mut inner = self.inner.lock().unwrap();
+        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         inner.generation = inner.generation.wrapping_add(1);
         inner.idle_conns.clear();
         inner.connecting.clear();
     }
 
     pub fn remove(&self, key: &Key) {
-        self.inner.lock().unwrap().idle_conns.remove(key);
+        self.inner
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .idle_conns
+            .remove(key);
     }
 
     pub fn new_connection(
@@ -283,11 +340,19 @@ impl Pool {
                 transport.close(0_u32.into(), b"early data rejected");
                 return;
             }
-            *confirmation.route.last_peer.lock().unwrap() = Some(transport.remote_address());
+            *confirmation
+                .route
+                .last_peer
+                .lock()
+                .unwrap_or_else(|e| e.into_inner()) = Some(transport.remote_address());
             let error = future::poll_fn(|cx| {
                 let result = driver.poll_close(cx);
                 if let Some(settings) = driver.peer_settings() {
-                    *confirmation.route.settings.lock().unwrap() = Some(settings);
+                    *confirmation
+                        .route
+                        .settings
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner()) = Some(settings);
                 }
                 result
             })
@@ -295,7 +360,7 @@ impl Pool {
             trace!("HTTP/3 driver closed: {error:?}");
         });
 
-        let mut inner = self.inner.lock().unwrap();
+        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
 
         // We clean up "connecting" here so we don't have to acquire the lock again.
         let (key, generation) = lock.forget();
@@ -316,8 +381,9 @@ impl Pool {
             unreachable!("there should be one connecting lock at a time");
         };
         // Send the client to all our awaiters
-        let pool_client = if let Err(watch::error::SendError(Some(unsent_client))) =
-            notifier.send(Some(client.clone()))
+        let pool_client = if let Err(watch::error::SendError(ConnectingOutcome::Connected(
+            unsent_client,
+        ))) = notifier.send(ConnectingOutcome::Connected(client.clone()))
         {
             // If there are no awaiters, the client is returned to us. As a
             // micro optimisation, let's reuse it and avoid cloning.
@@ -335,13 +401,13 @@ impl Pool {
 
 struct PoolInner {
     generation: u64,
-    connecting: HashMap<Key, watch::Sender<Option<PoolClient>>>,
+    connecting: HashMap<Key, watch::Sender<ConnectingOutcome>>,
     idle_conns: HashMap<Key, PoolConnection>,
     timeout: Option<Duration>,
 }
 
 impl PoolInner {
-    fn insert(&mut self, key: Key, conn: PoolConnection) {
+    fn prune_invalid(&mut self) {
         let now = tokio::time::Instant::now();
         let timeout = self.timeout;
         self.idle_conns.retain(|_, connection| {
@@ -350,6 +416,10 @@ impl PoolInner {
                     now.saturating_duration_since(connection.idle_timeout) <= timeout
                 })
         });
+    }
+
+    fn insert(&mut self, key: Key, conn: PoolConnection) {
+        self.prune_invalid();
         // Bound idle origins as well as the alternative service cache. Active
         // streams own their sender independently and survive idle eviction.
         if self.idle_conns.len() >= 256 {
@@ -990,5 +1060,34 @@ mod tests {
         assert!(matches!(pool.connecting(&key), Connecting::InProgress(_)));
         drop(current);
         assert!(matches!(pool.connecting(&key), Connecting::Acquired(_)));
+    }
+
+    #[tokio::test]
+    async fn connecting_waiter_distinguishes_cancellation_from_failure() {
+        let pool = Pool::new(None);
+        let key = extract_domain(&"https://origin.test/".parse().unwrap()).unwrap();
+
+        // Explicit failure reports Failed to waiters.
+        let Connecting::Acquired(lock) = pool.connecting(&key) else {
+            panic!("first attempt must own the lock");
+        };
+        let Connecting::InProgress(waiter) = pool.connecting(&key) else {
+            panic!("second attempt must wait");
+        };
+        lock.fail();
+        assert!(matches!(waiter.receive().await, ConnectingWaitResult::Failed));
+
+        // Dropping the lock (caller cancelled) reports Cancelled so a waiter can retry.
+        let Connecting::Acquired(lock) = pool.connecting(&key) else {
+            panic!("attempt after failure must own the lock");
+        };
+        let Connecting::InProgress(waiter) = pool.connecting(&key) else {
+            panic!("second attempt must wait");
+        };
+        drop(lock);
+        assert!(matches!(
+            waiter.receive().await,
+            ConnectingWaitResult::Cancelled
+        ));
     }
 }
