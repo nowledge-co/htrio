@@ -51,9 +51,11 @@ mod http3 {
     use crate::alt_svc::AltSvcCache;
     use crate::error::{self, BoxError};
     use crate::http3::{RecoveryReason, TransportInfo, TransportSelection};
+    use crate::logging::{classify_error, sanitize_origin, ClientLogger, LogLevel};
     use crate::proxy::Matcher;
     use crate::Body;
 
+    const LOG_TARGET: &str = "htrio::transport";
     const MAX_NETWORK_RECOMPUTATIONS: usize = 2;
 
     #[derive(Clone)]
@@ -66,6 +68,7 @@ mod http3 {
         pub(crate) proxies: Arc<Vec<Matcher>>,
         pub(crate) connect_timeout: Option<Duration>,
         pub(crate) alternative_timeout: Duration,
+        pub(crate) logger: ClientLogger,
     }
 
     struct CandidateSnapshot {
@@ -110,10 +113,21 @@ mod http3 {
         }
 
         pub(crate) fn network_changed(&mut self) {
+            let generation = self.cache.generation();
             if let Some(client) = self.client.as_mut() {
-                client.network_generation(self.cache.generation());
+                client.network_generation(generation);
             }
             self.tcp_preconnect.ready.clear();
+            if self.logger.is_enabled(LogLevel::Debug, LOG_TARGET) {
+                let gen_str = generation.to_string();
+                self.logger.emit(
+                    LogLevel::Debug,
+                    LOG_TARGET,
+                    "network_changed",
+                    &[("generation", gen_str.as_str())],
+                    format_args!("invalidated HTTP/3 pool and routes after network change"),
+                );
+            }
         }
 
         pub(crate) fn rebind(&self, socket: std::net::UdpSocket) -> crate::Result<()> {
@@ -131,18 +145,20 @@ mod http3 {
         ) -> crate::Result<CandidateSnapshot> {
             for _ in 0..=MAX_NETWORK_RECOMPUTATIONS {
                 let generation = self.sync_generation();
+                let Some(client) = self.client.as_ref() else {
+                    return Ok(CandidateSnapshot {
+                        generation,
+                        alternatives: Vec::new(),
+                        requires_ech: false,
+                        race_delay: Duration::from_millis(250),
+                    });
+                };
                 let (cached, race_delay) = self.cache.candidates_with_race_delay(origin);
                 let mut alternatives = cached
                     .into_iter()
-                    .filter(|alternative| {
-                        !self
-                            .client
-                            .as_ref()
-                            .unwrap()
-                            .is_broken(origin, &alternative.authority, proxy)
-                    })
+                    .filter(|alternative| !client.is_broken(origin, &alternative.authority, proxy))
                     .collect::<Vec<_>>();
-                let services = self.client.as_ref().unwrap().discover(origin, proxy).await;
+                let services = client.discover(origin, proxy).await;
                 if self.cache.generation() != generation {
                     continue;
                 }
@@ -155,11 +171,7 @@ mod http3 {
                         && !alternatives
                             .iter()
                             .any(|alternative| alternative.authority == service.authority)
-                        && !self
-                            .client
-                            .as_ref()
-                            .unwrap()
-                            .is_broken(origin, &service.authority, proxy)
+                        && !client.is_broken(origin, &service.authority, proxy)
                     {
                         alternatives.push(service);
                     }
@@ -437,11 +449,29 @@ mod http3 {
                                         },
                                     );
                                     self.cache.remove(&origin, &alternative);
-                                    self.client.as_ref().unwrap().reject(
-                                        &origin,
-                                        alternative.authority,
-                                        proxy.as_ref(),
-                                    );
+                                    if self.logger.is_enabled(LogLevel::Warn, LOG_TARGET) {
+                                        let origin_str = sanitize_origin(&origin);
+                                        let alt_str = alternative.authority.as_str();
+                                        self.logger.emit(
+                                            LogLevel::Warn,
+                                            LOG_TARGET,
+                                            "h3_misdirected",
+                                            &[
+                                                ("origin", origin_str.as_str()),
+                                                ("alternative", alt_str),
+                                            ],
+                                            format_args!(
+                                                "HTTP/3 returned 421 Misdirected Request; evicted alternative"
+                                            ),
+                                        );
+                                    }
+                                    if let Some(client) = self.client.as_ref() {
+                                        client.reject(
+                                            &origin,
+                                            alternative.authority,
+                                            proxy.as_ref(),
+                                        );
+                                    }
                                     // Evict the route even when replay is forbidden. The
                                     // shared policy owns cloning, scope, limits and budget.
                                     // ECH-required routes must never fall back to clear SNI.
@@ -453,14 +483,17 @@ mod http3 {
                                     return Ok(response);
                                 }
                                 Ok(mut response) => {
-                                    self.annotate(
-                                        &mut response,
+                                    let selection = if alternative.from_dns {
+                                        TransportSelection::HttpsRecord
+                                    } else {
+                                        TransportSelection::AltSvc
+                                    };
+                                    self.annotate(&mut response, started, selection);
+                                    self.log_transport_selected(
+                                        &origin,
+                                        &response,
                                         started,
-                                        if alternative.from_dns {
-                                            TransportSelection::HttpsRecord
-                                        } else {
-                                            TransportSelection::AltSvc
-                                        },
+                                        selection,
                                     );
                                     self.observe(&origin, &response, started, generation);
                                     return Ok(response);
@@ -490,13 +523,28 @@ mod http3 {
                             }
                             if generation == self.cache.generation() {
                                 for alternative in failed {
-                                    self.client.as_ref().unwrap().confirm_broken(
-                                        &origin,
-                                        alternative,
-                                        proxy.as_ref(),
-                                    );
+                                    if self.logger.is_enabled(LogLevel::Warn, LOG_TARGET) {
+                                        let origin_str = sanitize_origin(&origin);
+                                        let alt_str = alternative.as_str();
+                                        self.logger.emit(
+                                            LogLevel::Warn,
+                                            LOG_TARGET,
+                                            "h3_route_broken",
+                                            &[
+                                                ("origin", origin_str.as_str()),
+                                                ("alternative", alt_str),
+                                            ],
+                                            format_args!(
+                                                "confirmed HTTP/3 alternative broken after TCP fallback succeeded"
+                                            ),
+                                        );
+                                    }
+                                    if let Some(client) = self.client.as_ref() {
+                                        client.confirm_broken(&origin, alternative, proxy.as_ref());
+                                    }
                                 }
                             }
+                            self.log_transport_selected(&origin, &response, started, selection);
                             self.observe(&origin, &response, started, generation);
                             return Ok(response);
                         }
@@ -514,6 +562,12 @@ mod http3 {
                     .await
                     .map_err(error::request)?;
                 self.annotate(&mut response, started, TransportSelection::ExplicitHttp3);
+                self.log_transport_selected(
+                    &origin,
+                    &response,
+                    started,
+                    TransportSelection::ExplicitHttp3,
+                );
                 self.observe(&origin, &response, started, generation);
                 return Ok(response);
             }
@@ -524,6 +578,7 @@ mod http3 {
                 .map_err(error::request)?
                 .map(boxed);
             self.annotate(&mut response, started, tcp_selection);
+            self.log_transport_selected(&origin, &response, started, tcp_selection);
             self.observe(&origin, &response, started, generation);
             Ok(response)
         }
@@ -563,6 +618,22 @@ mod http3 {
                         if self.cache.generation() != generation || is_route_invalidated(&error) {
                             return CandidateOutcome::Invalidated;
                         }
+                        if self.logger.is_enabled(LogLevel::Debug, LOG_TARGET) {
+                            let origin_str = sanitize_origin(origin);
+                            let alt_str = alternative.authority.as_str();
+                            let reason = classify_error(&error);
+                            self.logger.emit(
+                                LogLevel::Debug,
+                                LOG_TARGET,
+                                "h3_prepare_failed",
+                                &[
+                                    ("origin", origin_str.as_str()),
+                                    ("alternative", alt_str),
+                                    ("reason", reason),
+                                ],
+                                format_args!("HTTP/3 candidate preparation failed"),
+                            );
+                        }
                         failed.push(alternative.authority);
                         last = error.into();
                     }
@@ -596,21 +667,38 @@ mod http3 {
                     .as_ref()
                     .is_ok_and(|response| response.status() == StatusCode::MISDIRECTED_REQUEST)
                 {
-                    self.client.as_ref().unwrap().reject_connection(&connection);
+                    if let Some(client) = self.client.as_ref() {
+                        client.reject_connection(&connection);
+                    }
                 }
                 if result.is_ok() || pending.is_none() || attempt == 1 {
                     return result;
                 }
-                recovery = Some(
-                    if result.as_ref().err().is_some_and(|error| {
-                        error.is::<super::super::h3_client::session::EarlyDataRejected>()
-                    }) {
-                        RecoveryReason::EarlyDataRejected
-                    } else {
-                        RecoveryReason::ConnectionRetired
-                    },
-                );
-                self.client.as_ref().unwrap().retire_connection(&connection);
+                let reason = if result.as_ref().err().is_some_and(|error| {
+                    error.is::<super::super::h3_client::session::EarlyDataRejected>()
+                }) {
+                    RecoveryReason::EarlyDataRejected
+                } else {
+                    RecoveryReason::ConnectionRetired
+                };
+                let (level, event) = match reason {
+                    RecoveryReason::EarlyDataRejected => (LogLevel::Warn, "h3_early_data_rejected"),
+                    _ => (LogLevel::Debug, "h3_connection_retired"),
+                };
+                if self.logger.is_enabled(level, LOG_TARGET) {
+                    let origin_str = sanitize_origin(origin);
+                    self.logger.emit(
+                        level,
+                        LOG_TARGET,
+                        event,
+                        &[("origin", origin_str.as_str())],
+                        format_args!("reconnecting HTTP/3 route after {reason:?}"),
+                    );
+                }
+                recovery = Some(reason);
+                if let Some(client) = self.client.as_ref() {
+                    client.retire_connection(&connection);
+                }
                 connection = self
                     .prepare_with_early(
                         origin,
@@ -699,11 +787,79 @@ mod http3 {
                     )
                     .await;
                 if result.is_err() && transport.cache.generation() == generation {
+                    if transport.logger.is_enabled(LogLevel::Warn, LOG_TARGET) {
+                        let origin_str = sanitize_origin(&origin);
+                        let alt_str = alternative.as_str();
+                        transport.logger.emit(
+                            LogLevel::Warn,
+                            LOG_TARGET,
+                            "h3_route_broken",
+                            &[("origin", origin_str.as_str()), ("alternative", alt_str)],
+                            format_args!("background HTTP/3 probe failed; marking route broken"),
+                        );
+                    }
                     if let Some(client) = transport.client.as_ref() {
                         client.confirm_broken(&origin, alternative, proxy.as_ref());
                     }
+                } else if transport.logger.is_enabled(LogLevel::Debug, LOG_TARGET) {
+                    let origin_str = sanitize_origin(&origin);
+                    let alt_str = alternative.as_str();
+                    let outcome = if result.is_ok() { "healthy" } else { "stale" };
+                    transport.logger.emit(
+                        LogLevel::Debug,
+                        LOG_TARGET,
+                        "h3_probe_done",
+                        &[
+                            ("origin", origin_str.as_str()),
+                            ("alternative", alt_str),
+                            ("outcome", outcome),
+                        ],
+                        format_args!("background HTTP/3 probe finished"),
+                    );
                 }
             });
+        }
+
+        fn log_transport_selected(
+            &self,
+            origin: &Uri,
+            response: &Response<ResponseBody>,
+            started: Instant,
+            selection: TransportSelection,
+        ) {
+            if !self.logger.is_enabled(LogLevel::Debug, LOG_TARGET) {
+                return;
+            }
+            let origin_str = sanitize_origin(origin);
+            let protocol = match response.version() {
+                Version::HTTP_3 => "h3",
+                Version::HTTP_2 => "h2",
+                Version::HTTP_11 => "http/1.1",
+                Version::HTTP_10 => "http/1.0",
+                _ => "other",
+            };
+            let selection_str = match selection {
+                TransportSelection::AltSvc => "alt_svc",
+                TransportSelection::HttpsRecord => "https_record",
+                TransportSelection::ExplicitHttp3 => "explicit_h3",
+                TransportSelection::TcpRace => "tcp_race",
+                TransportSelection::ConnectionFallback => "connection_fallback",
+                TransportSelection::Origin => "origin",
+                TransportSelection::MisdirectedFallback => "misdirected_fallback",
+            };
+            let elapsed_ms = started.elapsed().as_millis().to_string();
+            self.logger.emit(
+                LogLevel::Debug,
+                LOG_TARGET,
+                "transport_selected",
+                &[
+                    ("origin", origin_str.as_str()),
+                    ("protocol", protocol),
+                    ("selection", selection_str),
+                    ("elapsed_ms", elapsed_ms.as_str()),
+                ],
+                format_args!("request completed transport selection"),
+            );
         }
 
         fn annotate(
