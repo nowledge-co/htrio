@@ -23,6 +23,19 @@ use std::time::Duration;
 
 pub(crate) use pool::{can_send_early, PoolClient};
 
+/// Returned when a caller-supplied route snapshot or in-flight attempt is invalidated by a
+/// network change and the selection/race owner must discard or recompute candidates.
+#[derive(Debug)]
+pub(crate) struct RouteInvalidated;
+
+impl std::fmt::Display for RouteInvalidated {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("HTTP/3 route invalidated by network change")
+    }
+}
+
+impl std::error::Error for RouteInvalidated {}
+
 /// Destination and handshake policy retained for one request hop and its retries.
 #[derive(Clone)]
 pub(crate) struct Route {
@@ -85,15 +98,23 @@ impl H3Client {
         proxy: Option<&crate::proxy::Intercepted>,
         allow_early: bool,
         deadline: Option<tokio::time::Instant>,
+        expected_generation: Option<u64>,
     ) -> Result<PoolClient, BoxError> {
         let caller_alternative = alternative;
         let mut retried_after_invalidation = false;
         loop {
-            let generation = self
+            let current_generation = self
                 .health
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
                 .generation;
+            let generation = match expected_generation {
+                Some(expected) if current_generation != expected => {
+                    return Err(Box::new(RouteInvalidated));
+                }
+                Some(expected) => expected,
+                None => current_generation,
+            };
             let resolved_alternative = if caller_alternative.is_none() {
                 self.discover(origin, proxy)
                     .await
@@ -128,12 +149,30 @@ impl H3Client {
                     if (!requires_ech || client.info.uses_ech())
                         && (allow_early || client.info.early.accepted().await)
                     {
+                        if self
+                            .health
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .generation
+                            != generation
+                        {
+                            break true;
+                        }
                         trace!("getting HTTP/3 client from pool with key {key:?}");
                         return Ok(client);
                     }
                     self.pool.remove(&key);
                 }
                 if let Some(client) = self.try_coalesce(origin, &key, requires_ech) {
+                    if self
+                        .health
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .generation
+                        != generation
+                    {
+                        break true;
+                    }
                     return Ok(client);
                 }
                 match self.pool.connecting(&key) {
@@ -156,6 +195,15 @@ impl H3Client {
                             return Ok(client);
                         }
                         pool::ConnectingWaitResult::Failed => {
+                            if self
+                                .health
+                                .lock()
+                                .unwrap_or_else(|e| e.into_inner())
+                                .generation
+                                != generation
+                            {
+                                break true;
+                            }
                             return Err("failed to establish HTTP/3 connection".into());
                         }
                         pool::ConnectingWaitResult::Invalidated => {
@@ -195,6 +243,7 @@ impl H3Client {
                                 key,
                                 requires_ech,
                                 generation,
+                                expected_generation,
                                 proxy,
                                 allow_early,
                                 deadline,
@@ -205,10 +254,14 @@ impl H3Client {
             };
 
             if invalidated {
-                // If the caller supplied a route selected on the previous network (for example,
-                // a non-persistent Alt-Svc alternative), do not reuse it on the new network.
-                if caller_alternative.is_some() || retried_after_invalidation {
-                    return Err("HTTP/3 route invalidated by network change".into());
+                // If the caller bound this attempt to a generation or supplied a route selected on
+                // the previous network (for example, a non-persistent Alt-Svc alternative), report
+                // invalidation so the caller discards/recomputes its entire candidate snapshot.
+                if expected_generation.is_some()
+                    || caller_alternative.is_some()
+                    || retried_after_invalidation
+                {
+                    return Err(Box::new(RouteInvalidated));
                 }
                 // For explicit HTTP/3 where discovery belongs to `prepare`, re-consult
                 // discovery against the new network (including any updated ECH requirement).
@@ -218,12 +271,14 @@ impl H3Client {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn finish_connect(
         &mut self,
         lock: pool::ConnectingLock,
         key: pool::Key,
         requires_ech: bool,
         generation: u64,
+        expected_generation: Option<u64>,
         proxy: Option<&crate::proxy::Intercepted>,
         allow_early: bool,
         deadline: Option<tokio::time::Instant>,
@@ -248,14 +303,30 @@ impl H3Client {
             Ok(established) => established,
             Err(error) => {
                 lock.fail();
+                if expected_generation.is_some()
+                    && self
+                        .health
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .generation
+                        != generation
+                {
+                    return Err(Box::new(RouteInvalidated));
+                }
                 return Err(error);
             }
         };
-        {
+        let current_generation = {
             let mut health = self.health.lock().unwrap_or_else(|e| e.into_inner());
             if health.generation == generation {
                 health.failed.remove(&key);
             }
+            health.generation
+        };
+        if expected_generation.is_some() && current_generation != generation {
+            drop(lock);
+            drop(established);
+            return Err(Box::new(RouteInvalidated));
         }
         Ok(self.pool.new_connection(
             lock,

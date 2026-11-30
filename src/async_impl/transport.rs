@@ -47,12 +47,14 @@ mod http3 {
 
     use super::super::body::{boxed, ResponseBody};
     use super::super::client::HyperClient;
-    use super::super::h3_client::{H3Client, PoolClient, Route};
+    use super::super::h3_client::{H3Client, PoolClient, Route, RouteInvalidated};
     use crate::alt_svc::AltSvcCache;
     use crate::error::{self, BoxError};
     use crate::http3::{RecoveryReason, TransportInfo, TransportSelection};
     use crate::proxy::Matcher;
     use crate::Body;
+
+    const MAX_NETWORK_RECOMPUTATIONS: usize = 2;
 
     #[derive(Clone)]
     pub(crate) struct Http3Transport {
@@ -66,12 +68,47 @@ mod http3 {
         pub(crate) alternative_timeout: Duration,
     }
 
+    struct CandidateSnapshot {
+        generation: u64,
+        alternatives: Vec<crate::alt_svc::Alternative>,
+        requires_ech: bool,
+        race_delay: Duration,
+    }
+
+    enum CandidateOutcome {
+        Connected(PoolClient, crate::alt_svc::Alternative),
+        Failed(BoxError),
+        Invalidated,
+    }
+
     enum Prepared {
         Http3(PoolClient, crate::alt_svc::Alternative),
         Tcp(crate::connect::sealed::Conn, TransportSelection),
+        Invalidated,
+    }
+
+    fn is_route_invalidated(error: &(dyn std::error::Error + 'static)) -> bool {
+        let mut current = Some(error);
+        while let Some(err) = current {
+            if err.is::<RouteInvalidated>() {
+                return true;
+            }
+            current = err.source();
+        }
+        false
     }
 
     impl Http3Transport {
+        fn sync_generation(&mut self) -> u64 {
+            let generation = self.cache.generation();
+            if let Some(client) = self.client.as_mut() {
+                if client.network_generation(generation) {
+                    self.tcp_preconnect.ready.clear();
+                }
+            }
+            generation
+        }
+
         pub(crate) fn network_changed(&mut self) {
             if let Some(client) = self.client.as_mut() {
                 client.network_generation(self.cache.generation());
@@ -88,58 +125,69 @@ mod http3 {
         }
 
         async fn candidates(
-            &self,
+            &mut self,
             origin: &Uri,
             proxy: Option<&crate::proxy::Intercepted>,
-        ) -> crate::Result<(Vec<crate::alt_svc::Alternative>, bool, Duration)> {
-            let (cached, race_delay) = self.cache.candidates_with_race_delay(origin);
-            let mut alternatives = cached
-                .into_iter()
-                .filter(|alternative| {
-                    !self
-                        .client
-                        .as_ref()
-                        .unwrap()
-                        .is_broken(origin, &alternative.authority, proxy)
-                })
-                .collect::<Vec<_>>();
-            let services = self.client.as_ref().unwrap().discover(origin, proxy).await;
-            let requires_ech = services.iter().any(|service| service.requires_ech);
-            if requires_ech {
-                alternatives.clear();
-            }
-            for service in services {
-                if (!requires_ech || service.requires_ech)
-                    && !alternatives
-                        .iter()
-                        .any(|alternative| alternative.authority == service.authority)
-                    && !self
-                        .client
-                        .as_ref()
-                        .unwrap()
-                        .is_broken(origin, &service.authority, proxy)
-                {
-                    alternatives.push(service);
+        ) -> crate::Result<CandidateSnapshot> {
+            for _ in 0..=MAX_NETWORK_RECOMPUTATIONS {
+                let generation = self.sync_generation();
+                let (cached, race_delay) = self.cache.candidates_with_race_delay(origin);
+                let mut alternatives = cached
+                    .into_iter()
+                    .filter(|alternative| {
+                        !self
+                            .client
+                            .as_ref()
+                            .unwrap()
+                            .is_broken(origin, &alternative.authority, proxy)
+                    })
+                    .collect::<Vec<_>>();
+                let services = self.client.as_ref().unwrap().discover(origin, proxy).await;
+                if self.cache.generation() != generation {
+                    continue;
                 }
+                let requires_ech = services.iter().any(|service| service.requires_ech);
+                if requires_ech {
+                    alternatives.clear();
+                }
+                for service in services {
+                    if (!requires_ech || service.requires_ech)
+                        && !alternatives
+                            .iter()
+                            .any(|alternative| alternative.authority == service.authority)
+                        && !self
+                            .client
+                            .as_ref()
+                            .unwrap()
+                            .is_broken(origin, &service.authority, proxy)
+                    {
+                        alternatives.push(service);
+                    }
+                }
+                if self.cache.generation() != generation {
+                    continue;
+                }
+                if requires_ech && alternatives.is_empty() {
+                    return Err(error::request("all ECH service routes are unavailable"));
+                }
+                return Ok(CandidateSnapshot {
+                    generation,
+                    alternatives,
+                    requires_ech,
+                    race_delay,
+                });
             }
-            if requires_ech && alternatives.is_empty() {
-                return Err(error::request("all ECH service routes are unavailable"));
-            }
-            Ok((alternatives, requires_ech, race_delay))
+            Err(error::request(RouteInvalidated))
         }
 
         pub(crate) async fn preconnect(&mut self, origin: Uri) -> crate::Result<()> {
-            if let Some(client) = self.client.as_mut() {
-                if client.network_generation(self.cache.generation()) {
-                    self.tcp_preconnect.ready.clear();
-                }
-            }
+            let mut generation = self.sync_generation();
             let proxy = self
                 .proxies
                 .iter()
                 .find_map(|proxy| proxy.intercept(&origin));
             if self.prior_knowledge {
-                self.prepare_with_early(&origin, None, proxy.as_ref(), false, false)
+                self.prepare_with_early(&origin, None, proxy.as_ref(), false, false, None)
                     .await?;
             } else if self.discover
                 && self.client.is_some()
@@ -149,30 +197,62 @@ mod http3 {
                         && matches!(proxy.uri().scheme_str(), Some("socks5" | "socks5h"))
                 })
             {
-                let (alternatives, requires_ech, _) =
-                    self.candidates(&origin, proxy.as_ref()).await?;
-                let mut failed = Vec::new();
-                match self
-                    .prepare_candidates(&origin, alternatives, proxy.as_ref(), &mut failed, false)
-                    .await
-                {
-                    Ok(_) => return Ok(()),
-                    Err(error) if requires_ech => return Err(error::request(error)),
-                    Err(_) => {}
+                for attempt in 0..=MAX_NETWORK_RECOMPUTATIONS {
+                    let snapshot = self.candidates(&origin, proxy.as_ref()).await?;
+                    generation = snapshot.generation;
+                    if snapshot.alternatives.is_empty() {
+                        break;
+                    }
+                    let mut failed = Vec::new();
+                    match self
+                        .prepare_candidates(
+                            &origin,
+                            snapshot.generation,
+                            snapshot.alternatives,
+                            proxy.as_ref(),
+                            &mut failed,
+                            false,
+                        )
+                        .await
+                    {
+                        CandidateOutcome::Connected(_, _) => return Ok(()),
+                        CandidateOutcome::Invalidated => {
+                            if attempt == MAX_NETWORK_RECOMPUTATIONS {
+                                return Err(error::request(RouteInvalidated));
+                            }
+                            continue;
+                        }
+                        CandidateOutcome::Failed(error) if snapshot.requires_ech => {
+                            return Err(error::request(error));
+                        }
+                        CandidateOutcome::Failed(_) => {
+                            if self.cache.generation() != snapshot.generation {
+                                if attempt == MAX_NETWORK_RECOMPUTATIONS {
+                                    return Err(error::request(RouteInvalidated));
+                                }
+                                continue;
+                            }
+                            break;
+                        }
+                    }
                 }
                 let connection = self
                     .tcp_preconnect
                     .connect(origin.clone())
                     .await
                     .map_err(error::request)?;
-                self.tcp_preconnect.ready.insert(&origin, connection);
+                if self.cache.generation() == generation {
+                    self.tcp_preconnect.ready.insert(&origin, connection);
+                }
             } else {
                 let connection = self
                     .tcp_preconnect
                     .connect(origin.clone())
                     .await
                     .map_err(error::request)?;
-                self.tcp_preconnect.ready.insert(&origin, connection);
+                if self.cache.generation() == generation {
+                    self.tcp_preconnect.ready.insert(&origin, connection);
+                }
             }
             Ok(())
         }
@@ -196,12 +276,7 @@ mod http3 {
                 .proxies
                 .iter()
                 .find_map(|proxy| proxy.intercept(&origin));
-            let generation = self.cache.generation();
-            if let Some(client) = self.client.as_mut() {
-                if client.network_generation(generation) {
-                    self.tcp_preconnect.ready.clear();
-                }
-            }
+            let mut generation = self.sync_generation();
             let forced = self.prior_knowledge || request.version() == Version::HTTP_3;
             let supports_http3 = proxy.as_ref().is_none_or(|proxy| {
                 cfg!(feature = "socks")
@@ -231,48 +306,108 @@ mod http3 {
                 && request.version() == Version::HTTP_11
                 && !forced
             {
-                let (alternatives, requires_ech, race_delay) =
-                    self.candidates(&origin, proxy.as_ref()).await?;
-                if !alternatives.is_empty() {
+                for attempt in 0..=MAX_NETWORK_RECOMPUTATIONS {
+                    let snapshot = self.candidates(&origin, proxy.as_ref()).await?;
+                    generation = snapshot.generation;
+                    if snapshot.alternatives.is_empty() {
+                        break;
+                    }
                     let mut failed = Vec::new();
                     let tcp_prepare = self.tcp_preconnect.clone();
-                    let probe_candidates = alternatives
+                    let probe_candidates = snapshot
+                        .alternatives
                         .iter()
                         .map(|alternative| alternative.authority.clone())
                         .collect::<Vec<_>>();
                     let prepared = {
+                        let cache = Arc::clone(&self.cache);
                         let h3 = self.prepare_candidates(
                             &origin,
-                            alternatives,
+                            snapshot.generation,
+                            snapshot.alternatives,
                             proxy.as_ref(),
                             &mut failed,
                             allow_early,
                         );
                         let tcp_connect = async {
-                            tokio::time::sleep(race_delay).await;
+                            tokio::time::sleep(snapshot.race_delay).await;
                             tcp_prepare.connect(origin.clone()).await
                         };
                         tokio::pin!(h3, tcp_connect);
-                        if requires_ech {
-                            let (connection, alternative) = h3.await.map_err(error::request)?;
-                            Prepared::Http3(connection, alternative)
+                        if snapshot.requires_ech {
+                            match h3.await {
+                                CandidateOutcome::Connected(connection, alternative) => {
+                                    Prepared::Http3(connection, alternative)
+                                }
+                                CandidateOutcome::Invalidated => Prepared::Invalidated,
+                                CandidateOutcome::Failed(error) => {
+                                    return Err(error::request(error));
+                                }
+                            }
                         } else {
                             tokio::select! {
                                 result = &mut h3 => match result {
-                                    Ok((connection, alternative)) => Prepared::Http3(connection, alternative),
-                                    Err(_) => Prepared::Tcp(tcp_connect.await.map_err(error::request)?, TransportSelection::ConnectionFallback),
+                                    CandidateOutcome::Connected(connection, alternative) => {
+                                        Prepared::Http3(connection, alternative)
+                                    }
+                                    CandidateOutcome::Invalidated => Prepared::Invalidated,
+                                    CandidateOutcome::Failed(_) => {
+                                        if cache.generation() != snapshot.generation {
+                                            Prepared::Invalidated
+                                        } else {
+                                            match tcp_connect.await {
+                                                Ok(connection)
+                                                    if cache.generation() == snapshot.generation =>
+                                                {
+                                                    Prepared::Tcp(
+                                                        connection,
+                                                        TransportSelection::ConnectionFallback,
+                                                    )
+                                                }
+                                                Ok(_) => Prepared::Invalidated,
+                                                Err(tcp_error) => {
+                                                    if cache.generation() != snapshot.generation {
+                                                        Prepared::Invalidated
+                                                    } else {
+                                                        return Err(error::request(tcp_error));
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
                                 },
                                 result = &mut tcp_connect => match result {
-                                    Ok(connection) => Prepared::Tcp(connection, TransportSelection::TcpRace),
+                                    Ok(connection) => {
+                                        if cache.generation() != snapshot.generation {
+                                            Prepared::Invalidated
+                                        } else {
+                                            Prepared::Tcp(connection, TransportSelection::TcpRace)
+                                        }
+                                    }
                                     Err(tcp_error) => match h3.await {
-                                        Ok((connection, alternative)) => Prepared::Http3(connection, alternative),
-                                        Err(_) => return Err(error::request(tcp_error)),
+                                        CandidateOutcome::Connected(connection, alternative) => {
+                                            Prepared::Http3(connection, alternative)
+                                        }
+                                        CandidateOutcome::Invalidated => Prepared::Invalidated,
+                                        CandidateOutcome::Failed(_) => {
+                                            if cache.generation() != snapshot.generation {
+                                                Prepared::Invalidated
+                                            } else {
+                                                return Err(error::request(tcp_error));
+                                            }
+                                        }
                                     },
                                 },
                             }
                         }
                     };
                     match prepared {
+                        Prepared::Invalidated => {
+                            if attempt == MAX_NETWORK_RECOMPUTATIONS {
+                                return Err(error::request(RouteInvalidated));
+                            }
+                            continue;
+                        }
                         Prepared::Http3(connection, alternative) => {
                             *request.version_mut() = Version::HTTP_3;
                             if !alternative.from_dns {
@@ -341,7 +476,9 @@ mod http3 {
                                 .map_err(error::request)?
                                 .map(boxed);
                             self.annotate(&mut response, started, selection);
-                            if selection == TransportSelection::TcpRace {
+                            if selection == TransportSelection::TcpRace
+                                && generation == self.cache.generation()
+                            {
                                 if let Some(alternative) = probe_candidates.get(failed.len()) {
                                     self.probe_after_tcp(
                                         &origin,
@@ -369,7 +506,7 @@ mod http3 {
 
             if forced {
                 let connection = self
-                    .prepare_with_early(&origin, None, proxy.as_ref(), false, allow_early)
+                    .prepare_with_early(&origin, None, proxy.as_ref(), false, allow_early, None)
                     .await?;
                 *request.version_mut() = Version::HTTP_3;
                 let mut response = self
@@ -394,13 +531,17 @@ mod http3 {
         async fn prepare_candidates(
             &mut self,
             origin: &Uri,
+            generation: u64,
             alternatives: Vec<crate::alt_svc::Alternative>,
             proxy: Option<&crate::proxy::Intercepted>,
             failed: &mut Vec<http::uri::Authority>,
             allow_early: bool,
-        ) -> Result<(PoolClient, crate::alt_svc::Alternative), BoxError> {
+        ) -> CandidateOutcome {
             let mut last: BoxError = "no available HTTP/3 alternative".into();
             for alternative in alternatives {
+                if self.cache.generation() != generation {
+                    return CandidateOutcome::Invalidated;
+                }
                 match self
                     .prepare_with_early(
                         origin,
@@ -408,17 +549,29 @@ mod http3 {
                         proxy,
                         true,
                         allow_early,
+                        Some(generation),
                     )
                     .await
                 {
-                    Ok(connection) => return Ok((connection, alternative)),
+                    Ok(connection) => {
+                        if self.cache.generation() != generation {
+                            return CandidateOutcome::Invalidated;
+                        }
+                        return CandidateOutcome::Connected(connection, alternative);
+                    }
                     Err(error) => {
+                        if self.cache.generation() != generation || is_route_invalidated(&error) {
+                            return CandidateOutcome::Invalidated;
+                        }
                         failed.push(alternative.authority);
                         last = error.into();
                     }
                 }
             }
-            Err(last)
+            if self.cache.generation() != generation {
+                return CandidateOutcome::Invalidated;
+            }
+            CandidateOutcome::Failed(last)
         }
 
         async fn dispatch(
@@ -459,7 +612,14 @@ mod http3 {
                 );
                 self.client.as_ref().unwrap().retire_connection(&connection);
                 connection = self
-                    .prepare_with_early(origin, Some(alternative.clone()), proxy, automatic, false)
+                    .prepare_with_early(
+                        origin,
+                        Some(alternative.clone()),
+                        proxy,
+                        automatic,
+                        false,
+                        None,
+                    )
                     .await
                     .map_err(|error| Box::new(error) as BoxError)?;
             }
@@ -473,6 +633,7 @@ mod http3 {
             proxy: Option<&crate::proxy::Intercepted>,
             automatic: bool,
             allow_early: bool,
+            expected_generation: Option<u64>,
         ) -> crate::Result<PoolClient> {
             let client = self.client.as_mut().ok_or_else(|| {
                 error::request("HTTP/3 requires a rustls configuration with TLS 1.3 support")
@@ -489,7 +650,14 @@ mod http3 {
             };
             let deadline =
                 timeout.and_then(|timeout| tokio::time::Instant::now().checked_add(timeout));
-            let connect = client.prepare(origin, alternative, proxy, allow_early, deadline);
+            let connect = client.prepare(
+                origin,
+                alternative,
+                proxy,
+                allow_early,
+                deadline,
+                expected_generation,
+            );
             let result = match timeout {
                 Some(timeout) => tokio::time::timeout(timeout, connect)
                     .await
@@ -527,6 +695,7 @@ mod http3 {
                         proxy.as_ref(),
                         true,
                         false,
+                        Some(generation),
                     )
                     .await;
                 if result.is_err() && transport.cache.generation() == generation {
