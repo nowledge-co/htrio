@@ -16,7 +16,7 @@ const MAX_BW_FILTER_LEN: usize = 2;
 /// equivalent to BBR.ExtraAckedFilterLen <https://www.ietf.org/archive/id/draft-ietf-ccwg-bbr-05.html#section-2.11>
 const EXTRA_ACKED_FILTER_LEN: usize = 10;
 
-/// safety mechanism to flag packets as stale within our tracking VecDeque. rounds refer to <https://www.ietf.org/archive/id/draft-ietf-ccwg-bbr-05.html#section-5.5.1>.
+/// safety mechanism to prune aged packets from our tracking VecDeque. rounds refer to <https://www.ietf.org/archive/id/draft-ietf-ccwg-bbr-05.html#section-5.5.1>.
 /// The value of 10 rounds is picked because normally after max(kTimeThreshold * max(smoothed_rtt, latest_rtt), kGranularity) <https://datatracker.ietf.org/doc/html/rfc9002#section-6.1.2>
 /// the packet should have been declared lost already, this is just to guarantee that the VecDeque
 /// doesn't grow indefinitely.
@@ -213,14 +213,10 @@ struct BbrPacket {
     size: u16,
     /// equivalent to P.lost: C.lost when the packet was sent
     lost: u64,
-    /// used to flag acknowledgement within our VecDeque, a packet can be flagged lost after having
-    /// been flagged acknowledged hence the necessity of this flag being set before we remove
-    /// it from packets.
+    /// used to flag acknowledgement within our VecDeque until `on_end_acks` prunes the resolved
+    /// prefix.
     acknowledged: bool,
-    /// once a packet has been acknowledged, or has aged past [`ROUND_COUNT_WINDOW`], and every
-    /// packet ahead of it in its queue has too, it is marked for removal on the next ACK frame.
-    stale: bool,
-    /// used to mark packets stale if they're far from the current round <https://www.ietf.org/archive/id/draft-ietf-ccwg-bbr-05.html#section-5.5.1>
+    /// used to expire unresolved packets if they're far from the current round <https://www.ietf.org/archive/id/draft-ietf-ccwg-bbr-05.html#section-5.5.1>
     round_count: u64,
 }
 
@@ -502,6 +498,9 @@ pub struct Bbr3 {
     /// space indexed by `SpaceId as usize`. Packet numbers are only unique and only monotonic
     /// within a space, so the queues must be kept separate for the ordered lookups below to hold.
     packets: [VecDeque<BbrPacket>; 3],
+    /// Per-space index hint into `packets` for the next expected in-order ACK, avoiding
+    /// `binary_search_by_key` on the common ascending ACK path.
+    ack_cursor: [usize; 3],
     /// equivalent to RS: Per-ACK Rate Sample State <https://www.ietf.org/archive/id/draft-ietf-ccwg-bbr-05.html#section-2.2>
     rs: Option<BbrRateSample>,
     /// Rate sample being assembled from all packets newly acknowledged by the current ACK frame.
@@ -683,6 +682,7 @@ impl Bbr3 {
             pending_ack_sample: None,
             pending_newly_acked: 0,
             packets: Default::default(),
+            ack_cursor: [0; 3],
             rounds_since_bw_probe: 0,
             bw_probe_wait: Duration::ZERO,
             bw_probe_up_rounds: 0,
@@ -1481,13 +1481,56 @@ impl Bbr3 {
         })
     }
 
+    /// Look up `packet_number` in `space`, probing the in-order ACK cursor (`hint`, `hint + 1`)
+    /// in O(1) before falling back to `binary_search_by_key`.
+    #[inline]
+    fn find_packet(&self, space: SpaceId, packet_number: u64) -> Result<usize, usize> {
+        let packets = &self.packets[space as usize];
+        let hint = self.ack_cursor[space as usize];
+        if let Some(p) = packets.get(hint) {
+            if p.packet_number == packet_number {
+                return Ok(hint);
+            }
+            if let Some(next) = packets.get(hint + 1) {
+                if next.packet_number == packet_number {
+                    return Ok(hint + 1);
+                }
+            }
+        }
+        packets.binary_search_by_key(&packet_number, |p| p.packet_number)
+    }
+
+    /// Look up a lost packet in `space`, checking the front of the queue in O(1) first since
+    /// RFC 9002 loss detection reports losses in ascending packet number order.
+    #[inline]
+    fn find_lost_packet(&self, space: SpaceId, packet_number: u64) -> Result<usize, usize> {
+        let packets = &self.packets[space as usize];
+        if packets
+            .front()
+            .is_some_and(|p| p.packet_number == packet_number)
+        {
+            return Ok(0);
+        }
+        packets.binary_search_by_key(&packet_number, |p| p.packet_number)
+    }
+
+    /// Remove the tracked packet at `packet_index` in `space` while keeping `ack_cursor` aligned.
+    #[inline]
+    fn remove_packet(&mut self, space: SpaceId, packet_index: usize) -> BbrPacket {
+        let space_idx = space as usize;
+        if packet_index < self.ack_cursor[space_idx] {
+            self.ack_cursor[space_idx] -= 1;
+        }
+        self.packets[space_idx]
+            .remove(packet_index)
+            .expect("packet_index must be in bounds")
+    }
+
     /// equivalent to BBRHandleLostPacket <https://www.ietf.org/archive/id/draft-ietf-ccwg-bbr-05.html#section-5.5.10.2-11>
-    fn process_lost_packet(&mut self, packet_index: usize, space: SpaceId, now: Instant) {
-        let p = self.packets[space as usize][packet_index];
+    fn handle_lost_packet(&mut self, p: BbrPacket, now: Instant) {
         self.enter_recovery(now, p.send_time);
-        self.note_loss(space, p.packet_number);
+        self.note_loss(p.space, p.packet_number);
         if !self.bw_probe_samples {
-            self.packets[space as usize].remove(packet_index);
             return;
         }
         if let Some(mut rate_sample) = self.rs {
@@ -1501,7 +1544,6 @@ impl Bbr3 {
                 self.handle_inflight_too_high(now);
             }
         }
-        self.packets[space as usize].remove(packet_index);
     }
 
     /// equivalent to BBRNoteLoss <https://www.ietf.org/archive/id/draft-ietf-ccwg-bbr-05.html#section-5.5.10.2-11>
@@ -1638,13 +1680,13 @@ impl Bbr3 {
         self.delivered_time = Some(now);
         self.pending_newly_acked = self.pending_newly_acked.saturating_add(bytes);
 
-        let Ok(p_index) =
-            self.packets[space as usize].binary_search_by_key(&packet_number, |p| p.packet_number)
-        else {
+        let Ok(p_index) = self.find_packet(space, packet_number) else {
             return;
         };
-        let p = self.packets[space as usize][p_index];
-        self.packets[space as usize][p_index].acknowledged = true;
+        let p_ref = &mut self.packets[space as usize][p_index];
+        p_ref.acknowledged = true;
+        let p = *p_ref;
+        self.ack_cursor[space as usize] = p_index + 1;
 
         if self.is_newest_packet(p) {
             self.first_send_time = Some(p.send_time);
@@ -1690,23 +1732,23 @@ impl Bbr3 {
             self.app_limited = Ord::max(self.delivered + self.inflight, 1);
         }
         // Each queue is ordered by packet number and `round_count`, and nearly every packet
-        // resolves near its front, so prune only the resolved prefix: the work per ACK frame
-        // stays proportional to the packets resolved, not to everything in flight. An
-        // acknowledged packet behind an unresolved one waits until that one is acknowledged,
-        // declared lost, or ages out. Lookups only target unacknowledged packets or the
-        // largest packet of the ACK frame being processed, so this changes no decision; it
-        // only keeps up to `ROUND_COUNT_WINDOW` rounds of packets queued behind a stuck one.
+        // resolves near its front, so prune the resolved prefix immediately in a single pass:
+        // the work per ACK frame stays proportional to the packets resolved, not to everything in
+        // flight. An acknowledged packet behind an unresolved one waits until that one is
+        // acknowledged, declared lost, or ages out. `pending_ack_sample` already captured
+        // `last_packet` (and `self.rs` retains it for subsequent ECN processing on this ACK),
+        // so resolved packets no longer need to wait an extra ACK frame before popping.
         let round_count = self.round_count;
-        for packets in self.packets.iter_mut() {
-            while packets.front().is_some_and(|p| p.stale) {
+        for (space_idx, packets) in self.packets.iter_mut().enumerate() {
+            let mut popped = 0usize;
+            while packets
+                .front()
+                .is_some_and(|p| p.acknowledged || round_count - p.round_count > ROUND_COUNT_WINDOW)
+            {
                 packets.pop_front();
+                popped += 1;
             }
-            for p in packets.iter_mut() {
-                if !(p.acknowledged || round_count - p.round_count > ROUND_COUNT_WINDOW) {
-                    break;
-                }
-                p.stale = true;
-            }
+            self.ack_cursor[space_idx] = self.ack_cursor[space_idx].saturating_sub(popped);
         }
 
         let newly_acked = std::mem::take(&mut self.pending_newly_acked);
@@ -1754,10 +1796,15 @@ impl Bbr3 {
         // only process ecn here, regular packet loss is detected per packet in on_packet_lost.
         if is_ecn {
             self.lost += lost_bytes;
-            let p_index_result = self.packets[space as usize]
-                .binary_search_by_key(&largest_lost_pn, |p| p.packet_number);
-            if let Ok(p_index) = p_index_result {
-                self.process_lost_packet(p_index, space, now);
+            if let Ok(p_index) = self.find_packet(space, largest_lost_pn) {
+                let p = self.remove_packet(space, p_index);
+                self.handle_lost_packet(p, now);
+            } else if let Some(p) = self
+                .rs
+                .map(|rs| rs.last_packet)
+                .filter(|p| p.space == space && p.packet_number == largest_lost_pn)
+            {
+                self.handle_lost_packet(p, now);
             }
         }
         if is_persistent_congestion {
@@ -1774,11 +1821,10 @@ impl Bbr3 {
     ) {
         let lost_bytes_64 = lost_bytes as u64;
         self.lost += lost_bytes_64;
-        let p_index_result =
-            self.packets[space as usize].binary_search_by_key(&packet_number, |p| p.packet_number);
-        if let Ok(p_index) = p_index_result {
+        if let Ok(p_index) = self.find_lost_packet(space, packet_number) {
             self.inflight = self.inflight.saturating_sub(lost_bytes_64);
-            self.process_lost_packet(p_index, space, now);
+            let p = self.remove_packet(space, p_index);
+            self.handle_lost_packet(p, now);
         }
     }
 
@@ -1836,7 +1882,6 @@ impl Controller for Bbr3 {
             size: bytes,
             lost: self.lost,
             acknowledged: false,
-            stale: false,
             round_count: self.round_count,
         });
     }
@@ -7270,6 +7315,69 @@ mod test {
             "max_bw fell from {max_bw} to {} over sparse app-limited packets",
             bbr.max_bw
         );
+    }
+
+    #[test]
+    fn ack_cursor_tracks_out_of_order_acks_and_losses() {
+        let mut bbr = Bbr3::new(Arc::new(Bbr3Config::default()), 1200);
+        let rtt = RttEstimator::new(Duration::from_millis(10));
+        let start = Instant::now();
+        for pn in 0..8 {
+            Controller::on_packet_sent(&mut bbr, start, 1200, pn, SpaceId::Data);
+        }
+
+        // Ack 1, 2, 3 while 0 is still unacked (skipping head), then 5, 6 while 4 is unacked
+        let ack1 = start + Duration::from_millis(10);
+        for pn in [1, 2, 3, 5, 6] {
+            Controller::on_packet_acked(
+                &mut bbr,
+                ack1,
+                start,
+                1200,
+                pn,
+                SpaceId::Data,
+                false,
+                &rtt,
+            );
+        }
+        Controller::on_end_acks(&mut bbr, ack1, 3 * 1200, false, Some(6));
+        // Packet 0 blocks prefix pruning, so all 8 remain tracked
+        assert_eq!(bbr.packets[SpaceId::Data as usize].len(), 8);
+
+        // Declare packet 0 lost, then ack 4 late (out of order) and 7 in order
+        Controller::on_packet_lost(&mut bbr, ack1, 1200, 0, SpaceId::Data);
+        let ack2 = ack1 + Duration::from_millis(10);
+        Controller::on_packet_acked(&mut bbr, ack2, start, 1200, 4, SpaceId::Data, false, &rtt);
+        Controller::on_packet_acked(&mut bbr, ack2, start, 1200, 7, SpaceId::Data, false, &rtt);
+        Controller::on_end_acks(&mut bbr, ack2, 0, false, Some(7));
+
+        assert!(bbr.packets[SpaceId::Data as usize].is_empty());
+        assert_eq!(bbr.ack_cursor[SpaceId::Data as usize], 0);
+        assert_eq!(bbr.delivered, 7 * 1200);
+        assert_eq!(bbr.inflight, 0);
+    }
+
+    #[test]
+    fn ecn_congestion_after_on_end_acks_processes_just_popped_largest_packet() {
+        let mut bbr = Bbr3::new(Arc::new(Bbr3Config::default()), 1200);
+        let rtt = RttEstimator::new(Duration::from_millis(10));
+        let start = Instant::now();
+        for pn in 0..4 {
+            Controller::on_packet_sent(&mut bbr, start, 1200, pn, SpaceId::Data);
+        }
+
+        let ack = start + Duration::from_millis(10);
+        for pn in 0..4 {
+            Controller::on_packet_acked(&mut bbr, ack, start, 1200, pn, SpaceId::Data, false, &rtt);
+        }
+        Controller::on_end_acks(&mut bbr, ack, 0, false, Some(3));
+        // Immediate pruning already drained the queue before process_ecn runs
+        assert!(bbr.packets[SpaceId::Data as usize].is_empty());
+
+        Controller::on_ecn_congestion(&mut bbr, ack, start, 3, SpaceId::Data);
+        assert!(bbr.in_recovery);
+        assert!(bbr.loss_in_round);
+        assert_eq!(bbr.loss_events_in_round, 1);
     }
 
     #[test]
