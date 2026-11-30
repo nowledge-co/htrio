@@ -69,9 +69,10 @@ explicit store; enabling the Cargo feature alone does not enable storage.
 Default features include `rustls`, `http2`, `http3`, `charset`, `system-proxy`,
 `json`, `query`, `form`, `multipart`, `cookies`, `stream`, `gzip`, `brotli`,
 `deflate`, and `zstd`. `blocking`, `socks`, `native-tls`, `hickory-dns`,
-`http3-qlog`, and `http3-apple-fast-datapath` (opt-in batched `sendmsg_x`/`recvmsg_x`
-UDP I/O on Apple platforms; uses private Apple syscalls so keep disabled for App Store
-builds) are opt-in. For a smaller build, disable defaults and select features explicitly:
+`http3-qlog`, `http3-log`, `http3-tracing`, and `http3-apple-fast-datapath`
+(opt-in batched `sendmsg_x`/`recvmsg_x` UDP I/O on Apple platforms; uses private
+Apple syscalls so keep disabled for App Store builds) are opt-in. For a smaller
+build, disable defaults and select features explicitly:
 
 ```toml
 htrio = { version = "0.5.1", default-features = false, features = ["rustls", "http2", "json", "stream"] }
@@ -212,6 +213,44 @@ stays tied to its TCP control connection. Fragmented SOCKS UDP frames are
 ignored. A rejected UDP setup can fall back through the same SOCKS proxy before
 dispatch. Ordinary HTTP CONNECT proxies use TCP; explicit HTTP/3 through an
 unsupported proxy returns an error. Failed proxies are never bypassed directly.
+
+## Logging
+
+By default, `htrio` forwards its structured diagnostic records to the standard
+`log` crate and stays quiet at `INFO` and `WARN` during normal requests (`WARN`
+is reserved for degraded events such as broken-route backoff, 421 eviction,
+early-data rejection, or SOCKS5 UDP failures; routine transport selection and
+failovers emit at `DEBUG`/`TRACE`).
+
+Applications with their own logging pipeline can inject a per-client logger
+directly without installing a global `log` backend:
+
+```rust,no_run
+use std::sync::Arc;
+use htrio::logging::{LogLevel, from_log};
+
+let client = htrio::Client::builder()
+    .log_fn(LogLevel::Warn, |record| {
+        eprintln!("[{} {}] {}", record.level(), record.target(), record);
+    })
+    .build()?;
+
+// Or adapt an existing `Arc<dyn log::Log>` instance:
+# fn attach_log_backend(app_logger: Arc<dyn log::Log>) -> Result<htrio::Client, htrio::Error> {
+let client = htrio::Client::builder()
+    .logger(from_log(app_logger))
+    .build()?;
+# Ok(client)
+# }
+# Ok::<(), htrio::Error>(())
+```
+
+For full control (such as structured field routing or custom filtering),
+implement `htrio::logging::Logger` and pass it to `ClientBuilder::logger`.
+Per-client injection captures `htrio`'s structured transport and HTTP/3 events;
+existing `log` calls elsewhere in the crate and the optional `http3-log` /
+`http3-tracing` features (for deep Quinn / HTTP/3 frame logs) continue to emit
+through their respective process-global `log` or `tracing` backends.
 
 ## TLS
 

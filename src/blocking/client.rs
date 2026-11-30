@@ -492,6 +492,22 @@ impl ClientBuilder {
         self.with_inner(|inner| inner.alt_svc(enabled))
     }
 
+    /// Inject a custom per-client [`Logger`](crate::logging::Logger) sink.
+    ///
+    /// Receives `htrio`'s structured diagnostic events; see
+    /// [`crate::ClientBuilder::logger`] and [`crate::logging::from_log`] for details.
+    pub fn logger(self, logger: Arc<dyn crate::logging::Logger>) -> ClientBuilder {
+        self.with_inner(|inner| inner.logger(logger))
+    }
+
+    /// Inject a closure-based per-client logger filtered by `max_level`.
+    pub fn log_fn<F>(self, max_level: crate::logging::LogLevel, f: F) -> ClientBuilder
+    where
+        F: Fn(&crate::logging::LogRecord<'_>) + Send + Sync + 'static,
+    {
+        self.with_inner(|inner| inner.log_fn(max_level, f))
+    }
+
     /// Share an HTTP/3 alternative service cache.
     ///
     /// Clones already share their cache. Applications detecting network changes

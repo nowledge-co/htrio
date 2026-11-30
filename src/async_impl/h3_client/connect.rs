@@ -80,6 +80,7 @@ pub(crate) struct H3Connector {
     client_config: H3ClientConfig,
     local_addr: Option<IpAddr>,
     happy_eyeballs_delay: Duration,
+    logger: crate::logging::ClientLogger,
     network_epoch: Arc<std::sync::atomic::AtomicU64>,
     routes:
         Arc<Mutex<std::collections::HashMap<super::pool::Key, Arc<super::session::RouteState>>>>,
@@ -116,10 +117,16 @@ impl H3Connector {
             client_config,
             local_addr,
             happy_eyeballs_delay: HAPPY_EYEBALLS_DELAY,
+            logger: crate::logging::ClientLogger::default(),
             services: Default::default(),
             routes: Default::default(),
             network_epoch: Default::default(),
         })
+    }
+
+    pub(crate) fn with_logger(mut self, logger: crate::logging::ClientLogger) -> Self {
+        self.logger = logger;
+        self
     }
 
     fn origin_key(origin: &Uri) -> String {
@@ -576,13 +583,32 @@ impl H3Connector {
         allow_early: bool,
         deadline: Option<tokio::time::Instant>,
     ) -> Result<H3Connection, BoxError> {
-        let (socket, peer) = super::socks::SocksSocket::connect(
+        let (socket, peer) = match super::socks::SocksSocket::connect(
             proxy,
             target,
             &mut self.resolver.clone(),
             self.local_addr,
         )
-        .await?;
+        .await
+        {
+            Ok(pair) => pair,
+            Err(error) => {
+                if self
+                    .logger
+                    .is_enabled(crate::logging::LogLevel::Warn, "htrio::h3::socks")
+                {
+                    let reason = crate::logging::classify_error(error.as_ref());
+                    self.logger.emit(
+                        crate::logging::LogLevel::Warn,
+                        "htrio::h3::socks",
+                        "h3_socks_failed",
+                        &[("server", server_name), ("reason", reason)],
+                        format_args!("SOCKS5 UDP association failed"),
+                    );
+                }
+                return Err(error);
+            }
+        };
         let mut endpoint = Endpoint::new_with_abstract_socket(
             quinn::EndpointConfig::default(),
             None,
@@ -619,7 +645,7 @@ impl H3Connector {
         deadline: Option<tokio::time::Instant>,
     ) -> Result<H3Connection, BoxError> {
         let endpoint = self.endpoint()?;
-        let last_peer = *route.last_peer.lock().unwrap();
+        let last_peer = *route.last_peer.lock().unwrap_or_else(|e| e.into_inner());
         let ordered = order_addresses(&addrs, last_peer);
         let targets = ordered
             .into_iter()
@@ -629,6 +655,7 @@ impl H3Connector {
             })
             .take(16);
         let config = self.client_config.clone();
+        let logger = self.logger.clone();
         let server_name = server_name.to_owned();
         race_candidates(
             targets,
@@ -639,17 +666,40 @@ impl H3Connector {
                 let config = config.clone();
                 let quic_config = quic_config.clone();
                 let route = route.clone();
+                let logger = logger.clone();
                 let server_name = server_name.clone();
                 async move {
-                    let connecting = endpoint.connect_with(quic_config, address, &server_name)?;
-                    let (connection, early) = super::session::EarlyData::connect(
-                        connecting,
-                        route,
-                        allow_early,
-                        deadline,
-                    )
-                    .await?;
-                    Self::build_h3(&endpoint, connection, &config, early).await
+                    let result = async {
+                        let connecting = endpoint.connect_with(quic_config, address, &server_name)?;
+                        let (connection, early) = super::session::EarlyData::connect(
+                            connecting,
+                            route,
+                            allow_early,
+                            deadline,
+                        )
+                        .await?;
+                        Self::build_h3(&endpoint, connection, &config, early).await
+                    }
+                    .await;
+                    if let Err(ref error) = result {
+                        if logger.is_enabled(crate::logging::LogLevel::Debug, "htrio::h3::connect")
+                        {
+                            let peer = address.to_string();
+                            let reason = crate::logging::classify_error(error.as_ref());
+                            logger.emit(
+                                crate::logging::LogLevel::Debug,
+                                "htrio::h3::connect",
+                                "h3_candidate_failed",
+                                &[
+                                    ("server", server_name.as_str()),
+                                    ("peer", peer.as_str()),
+                                    ("reason", reason),
+                                ],
+                                format_args!("HTTP/3 candidate attempt failed"),
+                            );
+                        }
+                    }
+                    result
                 }
             },
         )
