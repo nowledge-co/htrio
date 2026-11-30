@@ -18,7 +18,9 @@ use tokio::sync::oneshot;
 
 #[test]
 fn typed_congestion_control_algorithms_build() {
-    use htrio::http3::CongestionControl::{Bbr1, Bbr3, Cubic};
+    use htrio::http3::CongestionControl::{self, Bbr1, Bbr3, Cubic};
+
+    assert_eq!(CongestionControl::default(), Bbr3);
 
     for algorithm in [Cubic, Bbr1, Bbr3] {
         htrio::Client::builder()
@@ -26,6 +28,61 @@ fn typed_congestion_control_algorithms_build() {
             .build()
             .unwrap();
     }
+}
+
+#[tokio::test]
+async fn default_bbr3_congestion_controller_transfers_multi_packet_response_and_upload() {
+    const BODY_LEN: usize = 512 * 1024;
+    let server = Server::new(|req, mut stream| async move {
+        if req.method() == http::Method::POST {
+            let mut received = 0;
+            let mut valid = true;
+            while let Some(mut data) = stream.recv_data().await.unwrap() {
+                let chunk = data.copy_to_bytes(data.remaining());
+                received += chunk.len();
+                valid &= chunk.iter().all(|byte| *byte == 0x5a);
+            }
+            assert!(valid);
+            stream.send_response(Response::new(())).await.unwrap();
+            stream
+                .send_data(Bytes::from(received.to_string()))
+                .await
+                .unwrap();
+        } else {
+            stream.send_response(Response::new(())).await.unwrap();
+            stream
+                .send_data(Bytes::from(vec![0x5a; BODY_LEN]))
+                .await
+                .unwrap();
+        }
+        stream.finish().await.unwrap();
+    })
+    .await;
+
+    let client = server
+        .client_builder()
+        .http3_keep_alive_interval(Some(Duration::from_secs(5)))
+        .build()
+        .unwrap();
+
+    let body = client
+        .get(server.url("/"))
+        .send()
+        .await
+        .unwrap()
+        .bytes()
+        .await
+        .unwrap();
+    assert_eq!(body.len(), BODY_LEN);
+    assert!(body.iter().all(|byte| *byte == 0x5a));
+
+    let response = client
+        .post(server.url("/"))
+        .body(vec![0x5a; BODY_LEN])
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.text().await.unwrap(), BODY_LEN.to_string());
 }
 
 #[tokio::test]
