@@ -8,7 +8,7 @@ use bytes::Bytes;
 use std::collections::HashMap;
 use std::future::{self, Future};
 use std::pin::Pin;
-use std::sync::mpsc::{Receiver, TryRecvError};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll};
 use std::time::Duration;
@@ -169,27 +169,24 @@ impl Pool {
     pub fn try_pool(&self, key: &Key) -> Option<PoolClient> {
         let mut inner = self.inner.lock().unwrap();
         let timeout = inner.timeout;
-        if let Some(conn) = inner.idle_conns.get(key) {
-            // We check first if the connection still valid
-            // and if not, we remove it from the pool.
-            if conn.is_invalid() {
-                trace!("pooled HTTP/3 connection is invalid so removing it...");
+        let conn = inner.idle_conns.get_mut(key)?;
+        // We check first if the connection is still valid
+        // and if not, we remove it from the pool.
+        if conn.is_invalid() {
+            trace!("pooled HTTP/3 connection is invalid so removing it...");
+            inner.idle_conns.remove(key);
+            return None;
+        }
+
+        if let Some(duration) = timeout {
+            if Instant::now().saturating_duration_since(conn.idle_timeout) > duration {
+                trace!("pooled connection expired");
                 inner.idle_conns.remove(key);
                 return None;
             }
-
-            if let Some(duration) = timeout {
-                if Instant::now().saturating_duration_since(conn.idle_timeout) > duration {
-                    trace!("pooled connection expired");
-                    inner.idle_conns.remove(key);
-                    return None;
-                }
-            }
         }
 
-        inner
-            .idle_conns
-            .get_mut(key).map(|conn| conn.pool())
+        Some(conn.pool())
     }
 
     pub fn coalescing_candidates(&self, key: &Key) -> Vec<(Key, PoolClient)> {
@@ -267,10 +264,18 @@ impl Pool {
             early,
             ech,
         } = established;
-        let (close_tx, close_rx) = std::sync::mpsc::channel();
+        let closed = Arc::new(AtomicBool::new(false));
+        let driver_closed = closed.clone();
         let mut confirmation = early.clone();
         let transport = connection.clone();
         tokio::spawn(async move {
+            struct CloseFlag(Arc<AtomicBool>);
+            impl Drop for CloseFlag {
+                fn drop(&mut self) {
+                    self.0.store(true, Ordering::Release);
+                }
+            }
+            let _close_flag = CloseFlag(driver_closed);
             let _endpoint = endpoint;
             // Rejected early streams have no reusable HTTP/3 state. Wait for
             // acceptance before interpreting fresh SETTINGS against remembered limits.
@@ -288,7 +293,6 @@ impl Pool {
             })
             .await;
             trace!("HTTP/3 driver closed: {error:?}");
-            close_tx.send(error).ok();
         });
 
         let mut inner = self.inner.lock().unwrap();
@@ -322,7 +326,7 @@ impl Pool {
             client.clone()
         };
 
-        let conn = PoolConnection::new(pool_client, close_rx);
+        let conn = PoolConnection::new(pool_client, closed);
         inner.insert(key, conn);
 
         client
@@ -508,46 +512,60 @@ impl PoolClient {
             handle: stream.priority_handle(),
             connection: self.info.connection.clone(),
         };
-        let (send, mut recv) = stream.split();
-        let upload = SendGuard {
-            stream: send,
-            finished: false,
-        };
-        let (tx, mut rx) = oneshot::channel::<Result<(), BoxError>>();
-        let task = tokio::spawn(async move {
-            let result = send_body(upload, req_body, expected_upload).await;
-            let _ = tx.send(result);
-        });
-        let upload = UploadTask(task.abort_handle());
-        let mut upload_done = false;
-        let mut informational = 0;
-        let mut response = loop {
-            tokio::select! {
-                result = &mut rx, if !upload_done => {
-                    upload_done = true;
-                    match result {
-                        Ok(Ok(())) => {},
-                        Ok(Err(error)) => return Err(error),
-                        Err(_) => return Err("HTTP/3 upload task terminated".into()),
-                    }
-                }
-                response = recv.recv_response() => {
-                    let response = response?;
-                    if response.status() == http::StatusCode::SWITCHING_PROTOCOLS {
-                        recv.stop_sending(h3::error::Code::H3_MESSAGE_ERROR);
-                        return Err("HTTP/3 forbids a 101 response".into());
-                    }
-                    if response.status().is_informational() {
-                        informational += 1;
-                        if informational > 64 {
-                            recv.stop_sending(h3::error::Code::H3_EXCESSIVE_LOAD);
-                            return Err("too many HTTP/3 informational responses".into());
-                        }
-                        continue;
-                    }
-                    break response;
+        let (mut send, mut recv) = stream.split();
+        let (mut rx, upload, mut upload_done) = if req_body.is_end_stream() {
+            if expected_upload.is_some_and(|length| length != 0) {
+                send.stop_stream(h3::error::Code::H3_REQUEST_CANCELLED);
+                return Err("request body shorter than Content-Length".into());
+            }
+            if let Err(error) = send.finish().await {
+                if !is_stop_sending(&error) {
+                    return Err(error.into());
                 }
             }
+            (None, None, true)
+        } else {
+            let upload = SendGuard {
+                stream: send,
+                finished: false,
+            };
+            let (tx, rx) = oneshot::channel::<Result<(), BoxError>>();
+            let task = tokio::spawn(async move {
+                let result = send_body(upload, req_body, expected_upload).await;
+                let _ = tx.send(result);
+            });
+            (Some(rx), Some(UploadTask(task.abort_handle())), false)
+        };
+        let mut informational = 0;
+        let mut response = loop {
+            let next_response = if let Some(send_rx) = rx.as_mut().filter(|_| !upload_done) {
+                tokio::select! {
+                    result = send_rx => {
+                        upload_done = true;
+                        match result {
+                            Ok(Ok(())) => continue,
+                            Ok(Err(error)) => return Err(error),
+                            Err(_) => return Err("HTTP/3 upload task terminated".into()),
+                        }
+                    }
+                    response = recv.recv_response() => response?,
+                }
+            } else {
+                recv.recv_response().await?
+            };
+            if next_response.status() == http::StatusCode::SWITCHING_PROTOCOLS {
+                recv.stop_sending(h3::error::Code::H3_MESSAGE_ERROR);
+                return Err("HTTP/3 forbids a 101 response".into());
+            }
+            if next_response.status().is_informational() {
+                informational += 1;
+                if informational > 64 {
+                    recv.stop_sending(h3::error::Code::H3_EXCESSIVE_LOAD);
+                    return Err("too many HTTP/3 informational responses".into());
+                }
+                continue;
+            }
+            break next_response;
         };
         let mut info = self.info.clone();
         info.reused = reused;
@@ -720,16 +738,16 @@ fn validate_trailers(headers: &http::HeaderMap) -> Result<(), BoxError> {
 
 #[derive(Clone)]
 pub struct PoolConnection {
-    // This receives errors from polling h3 driver.
-    close_rx: Arc<Mutex<Receiver<h3::error::ConnectionError>>>,
+    // Set when the background h3 driver task exits.
+    closed: Arc<AtomicBool>,
     client: PoolClient,
     idle_timeout: Instant,
 }
 
 impl PoolConnection {
-    pub fn new(client: PoolClient, close_rx: Receiver<h3::error::ConnectionError>) -> Self {
+    pub fn new(client: PoolClient, closed: Arc<AtomicBool>) -> Self {
         Self {
-            close_rx: Arc::new(Mutex::new(close_rx)),
+            closed,
             client,
             idle_timeout: Instant::now(),
         }
@@ -741,25 +759,20 @@ impl PoolConnection {
     }
 
     pub fn is_invalid(&self) -> bool {
-        if self.client.info.early.rejected() || !self.client.inner.is_available() {
-            return true;
-        }
-        match self.close_rx.lock().unwrap().try_recv() {
-            Err(TryRecvError::Empty) => false,
-            Err(TryRecvError::Disconnected) => true,
-            Ok(_) => true,
-        }
+        self.client.info.early.rejected()
+            || !self.client.inner.is_available()
+            || self.closed.load(Ordering::Acquire)
     }
 }
 
 struct Incoming<S: h3::quic::RecvStream, B: Buf> {
     inner: h3::client::RequestStream<S, B>,
     remaining: Option<u64>,
-    send_rx: oneshot::Receiver<Result<(), BoxError>>,
+    send_rx: Option<oneshot::Receiver<Result<(), BoxError>>>,
     send_done: bool,
     reading_trailers: bool,
     done: bool,
-    _upload: UploadTask,
+    _upload: Option<UploadTask>,
     _connection: SendRequest<OpenStreams, Bytes>,
 }
 
@@ -800,11 +813,15 @@ where
             return Poll::Ready(None);
         }
         if !this.send_done {
-            match Pin::new(&mut this.send_rx).poll(cx) {
-                Poll::Ready(Ok(Err(error))) => return this.fail(error),
-                Poll::Ready(Err(_)) => return this.fail("HTTP/3 upload task terminated"),
-                Poll::Ready(Ok(Ok(()))) => this.send_done = true,
-                Poll::Pending => {}
+            if let Some(send_rx) = this.send_rx.as_mut() {
+                match Pin::new(send_rx).poll(cx) {
+                    Poll::Ready(Ok(Err(error))) => return this.fail(error),
+                    Poll::Ready(Err(_)) => return this.fail("HTTP/3 upload task terminated"),
+                    Poll::Ready(Ok(Ok(()))) => this.send_done = true,
+                    Poll::Pending => {}
+                }
+            } else {
+                this.send_done = true;
             }
         }
         if !this.reading_trailers {
@@ -859,8 +876,7 @@ where
 }
 
 pub(crate) fn extract_domain(uri: &Uri) -> Result<Key, Error> {
-    let uri_clone = uri.clone();
-    match (uri_clone.scheme(), uri_clone.authority()) {
+    match (uri.scheme(), uri.authority()) {
         (Some(scheme), Some(auth)) => {
             let scheme_str = scheme.as_str();
             if scheme_str != "https" && scheme_str != "h3" {
