@@ -440,6 +440,8 @@ fn convert_write_error_to_stream_error(error: quinn::WriteError) -> StreamErrorI
 pub struct SendStream<B: Buf> {
     stream: quinn::SendStream,
     writing: Option<WriteBuf<B>>,
+    pending_chunks: [Bytes; 2],
+    pending_len: usize,
     stopped: Option<StoppedFuture>,
 }
 
@@ -454,6 +456,8 @@ where
         Self {
             stream,
             writing: None,
+            pending_chunks: [Bytes::new(), Bytes::new()],
+            pending_len: 0,
             stopped: None,
         }
     }
@@ -490,17 +494,38 @@ where
 
     #[cfg_attr(feature = "tracing", instrument(skip_all, level = "trace"))]
     fn poll_ready(&mut self, cx: &mut task::Context<'_>) -> Poll<Result<(), StreamErrorIncoming>> {
-        if let Some(ref mut data) = self.writing {
-            while data.has_remaining() {
-                let stream = Pin::new(&mut self.stream);
-                let written = ready!(stream.poll_write(cx, data.chunk()))
-                    .map_err(convert_write_error_to_stream_error)?;
-                data.advance(written);
+        loop {
+            if self.pending_len == 0 {
+                let Some(ref mut data) = self.writing else {
+                    return Poll::Ready(Ok(()));
+                };
+                while self.pending_len < self.pending_chunks.len() && data.has_remaining() {
+                    let len = data.chunk().len();
+                    self.pending_chunks[self.pending_len] = data.copy_to_bytes(len);
+                    self.pending_len += 1;
+                }
+                if !data.has_remaining() {
+                    self.writing = None;
+                }
+                if self.pending_len == 0 {
+                    return Poll::Ready(Ok(()));
+                }
+            }
+
+            let written = ready!(self
+                .stream
+                .poll_write_chunks(cx, &mut self.pending_chunks[..self.pending_len]))
+            .map_err(convert_write_error_to_stream_error)?;
+
+            if written.chunks == self.pending_len {
+                self.pending_len = 0;
+            } else if written.chunks > 0 {
+                debug_assert_eq!(written.chunks, 1);
+                debug_assert_eq!(self.pending_len, 2);
+                self.pending_chunks.swap(0, 1);
+                self.pending_len = 1;
             }
         }
-        // all data is written
-        self.writing = None;
-        Poll::Ready(Ok(()))
     }
 
     #[cfg_attr(feature = "tracing", instrument(skip_all, level = "trace"))]
@@ -524,7 +549,7 @@ where
 
     #[cfg_attr(feature = "tracing", instrument(skip_all, level = "trace"))]
     fn send_data<D: Into<WriteBuf<B>>>(&mut self, data: D) -> Result<(), StreamErrorIncoming> {
-        if self.writing.is_some() {
+        if self.writing.is_some() || self.pending_len > 0 {
             // This can only happen if the traits are misused by h3 itself
             // If this happens log an error and close the connection with H3_INTERNAL_ERROR
 
@@ -557,7 +582,7 @@ where
         cx: &mut task::Context<'_>,
         buf: &mut D,
     ) -> Poll<Result<usize, StreamErrorIncoming>> {
-        if self.writing.is_some() {
+        if self.writing.is_some() || self.pending_len > 0 {
             // This signifies a bug in implementation
             panic!("poll_send called while send stream is not ready")
         }
