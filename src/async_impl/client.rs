@@ -1733,9 +1733,15 @@ impl ClientBuilder {
 
     /// Inject a custom per-client [`Logger`](crate::logging::Logger) sink.
     ///
-    /// When set, `htrio` dispatches its structured diagnostic events directly to this logger
-    /// instead of the global `log` crate, allowing applications such as Nowledge Mem to route
-    /// client events into their own logging pipeline without installing a global `log` logger.
+    /// When set, `htrio` dispatches its structured transport and HTTP/3 diagnostic events
+    /// directly to this logger instead of the global `log` crate, allowing applications such
+    /// as Nowledge Mem to route client events into their own logging pipeline (or adapt an
+    /// existing [`log::Log`] via [`crate::logging::from_log`]) without installing a global
+    /// `log` logger.
+    ///
+    /// Existing `log` calls elsewhere in the crate and opt-in `http3-log` / `http3-tracing`
+    /// diagnostics continue to use their respective process-global `log` or `tracing`
+    /// backends.
     ///
     /// Normal requests remain silent at `Info` and `Warn`; degraded events (broken-route
     /// backoff, 421 eviction, early-data rejection, SOCKS5 failures) emit at `Warn`, and

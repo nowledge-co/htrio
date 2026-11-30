@@ -597,12 +597,13 @@ impl H3Connector {
                     .logger
                     .is_enabled(crate::logging::LogLevel::Warn, "htrio::h3::socks")
                 {
+                    let reason = crate::logging::classify_error(error.as_ref());
                     self.logger.emit(
                         crate::logging::LogLevel::Warn,
                         "htrio::h3::socks",
                         "h3_socks_failed",
-                        &[("server", server_name)],
-                        format_args!("SOCKS5 UDP association failed: {error}"),
+                        &[("server", server_name), ("reason", reason)],
+                        format_args!("SOCKS5 UDP association failed"),
                     );
                 }
                 return Err(error);
@@ -684,12 +685,17 @@ impl H3Connector {
                         if logger.is_enabled(crate::logging::LogLevel::Debug, "htrio::h3::connect")
                         {
                             let peer = address.to_string();
+                            let reason = crate::logging::classify_error(error.as_ref());
                             logger.emit(
                                 crate::logging::LogLevel::Debug,
                                 "htrio::h3::connect",
                                 "h3_candidate_failed",
-                                &[("server", server_name.as_str()), ("peer", peer.as_str())],
-                                format_args!("HTTP/3 candidate attempt failed: {error}"),
+                                &[
+                                    ("server", server_name.as_str()),
+                                    ("peer", peer.as_str()),
+                                    ("reason", reason),
+                                ],
+                                format_args!("HTTP/3 candidate attempt failed"),
                             );
                         }
                     }

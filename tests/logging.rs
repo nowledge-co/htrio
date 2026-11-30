@@ -384,3 +384,166 @@ async fn network_changed_emits_debug_event_to_injected_logger() {
         "expected network_changed debug event, got: {recorded:?}"
     );
 }
+
+#[tokio::test]
+async fn resolver_error_strings_never_leak_into_prepare_or_socks_logs() {
+    const SENTINEL_URL: &str =
+        "https://alice:secret-pass@mem.internal/sync?token=sentinel-leak-999";
+
+    struct SentinelResolver {
+        origin_addr: std::net::SocketAddr,
+    }
+
+    impl htrio::dns::Resolve for SentinelResolver {
+        fn resolve(&self, name: htrio::dns::Name) -> htrio::dns::Resolving {
+            if name.as_str() == "origin.test" {
+                let addrs: htrio::dns::Addrs = Box::new([self.origin_addr].into_iter());
+                return Box::pin(std::future::ready(Ok(addrs)));
+            }
+            // Return an io::Error whose message carries the credential/query sentinel
+            // for `alt-io.test`, and an opaque string error for other failing hosts.
+            let err: Box<dyn std::error::Error + Send + Sync> = if name.as_str() == "alt-io.test" {
+                Box::new(std::io::Error::new(
+                    std::io::ErrorKind::ConnectionRefused,
+                    format!("dns lookup failed via {SENTINEL_URL}"),
+                ))
+            } else {
+                format!("resolver backend error for {SENTINEL_URL}").into()
+            };
+            Box::pin(std::future::ready(Err(err)))
+        }
+    }
+
+    let (cert, key) = make_cert();
+    let (tcp_addr, tcp_task) = spawn_tcp_server(
+        cert.clone(),
+        key,
+        "h3=\"alt-opaque.test:8443\"; ma=3600, h3=\"alt-io.test:8443\"; ma=3600".to_owned(),
+    )
+    .await;
+
+    let logger = RecordingLogger::new(LogLevel::Trace);
+    let client = htrio::Client::builder()
+        .no_proxy()
+        .logger(logger.clone())
+        .tls_certs_only([htrio::Certificate::from_der(cert.as_ref()).unwrap()])
+        .dns_resolver(Arc::new(SentinelResolver {
+            origin_addr: tcp_addr,
+        }))
+        .build()
+        .unwrap();
+
+    let url = format!("https://origin.test:{}/sync", tcp_addr.port());
+    // Request 1 learns both Alt-Svc alternatives via TCP.
+    let _ = client
+        .get(&url)
+        .send()
+        .await
+        .unwrap()
+        .bytes()
+        .await
+        .unwrap();
+    // Request 2 attempts both H3 candidates, hitting resolver errors on both and falling back to TCP.
+    let resp = client.get(&url).send().await.unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let _ = resp.bytes().await.unwrap();
+
+    // Also exercise the SOCKS5 warning path (`h3_socks_failed`) when the `socks` feature is enabled.
+    #[cfg(feature = "socks")]
+    {
+        let socks_client = htrio::Client::builder()
+            .logger(logger.clone())
+            .proxy(htrio::Proxy::all("socks5://proxy-secret.test:1080").unwrap())
+            .http3_prior_knowledge()
+            .dns_resolver(Arc::new(SentinelResolver {
+                origin_addr: tcp_addr,
+            }))
+            .build()
+            .unwrap();
+        let socks_res = socks_client.get(&url).send().await;
+        assert!(
+            socks_res.is_err(),
+            "SOCKS5 proxy DNS failure must fail explicit HTTP/3 request"
+        );
+    }
+
+    let records = logger.snapshot();
+
+    assert!(
+        records.iter().any(|rec| rec.level == LogLevel::Debug
+            && rec.event == "h3_prepare_failed"
+            && rec.rendered.contains("reason=other")),
+        "expected h3_prepare_failed with bounded reason=other, got: {records:?}"
+    );
+    assert!(
+        records.iter().any(|rec| rec.level == LogLevel::Debug
+            && rec.event == "h3_prepare_failed"
+            && rec.rendered.contains("reason=connection_refused")),
+        "expected h3_prepare_failed with bounded reason=connection_refused, got: {records:?}"
+    );
+
+    #[cfg(feature = "socks")]
+    assert!(
+        records.iter().any(|rec| rec.level == LogLevel::Warn
+            && rec.event == "h3_socks_failed"
+            && rec.rendered.contains("reason=other")),
+        "expected h3_socks_failed warn event with bounded reason=other, got: {records:?}"
+    );
+
+    for rec in &records {
+        for forbidden in ["sentinel-leak-999", "secret-pass", "mem.internal", "alice"] {
+            assert!(
+                !rec.rendered.contains(forbidden) && !rec.target.contains(forbidden),
+                "log record leaked resolver error sentinel `{forbidden}`: {rec:?}"
+            );
+        }
+    }
+
+    tcp_task.abort();
+}
+
+#[tokio::test]
+async fn from_log_adapter_integrates_existing_log_backend_per_client() {
+    struct CaptureLog {
+        entries: Mutex<Vec<(log::Level, String, String)>>,
+    }
+
+    impl log::Log for CaptureLog {
+        fn enabled(&self, metadata: &log::Metadata<'_>) -> bool {
+            metadata.level() <= log::Level::Debug
+        }
+
+        fn log(&self, record: &log::Record<'_>) {
+            if self.enabled(record.metadata()) {
+                self.entries.lock().unwrap().push((
+                    record.level(),
+                    record.target().to_owned(),
+                    record.args().to_string(),
+                ));
+            }
+        }
+
+        fn flush(&self) {}
+    }
+
+    let backend = Arc::new(CaptureLog {
+        entries: Mutex::new(Vec::new()),
+    });
+    let client = htrio::Client::builder()
+        .no_proxy()
+        .logger(htrio::logging::from_log(backend.clone()))
+        .build()
+        .unwrap();
+
+    client.network_changed();
+
+    let entries = backend.entries.lock().unwrap().clone();
+    assert!(
+        entries.iter().any(|(lvl, target, msg)| {
+            *lvl == log::Level::Debug
+                && target == "htrio::transport"
+                && msg.contains("[network_changed]")
+        }),
+        "expected from_log backend to receive network_changed record, got: {entries:?}"
+    );
+}

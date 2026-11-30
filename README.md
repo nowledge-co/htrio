@@ -216,30 +216,41 @@ unsupported proxy returns an error. Failed proxies are never bypassed directly.
 
 ## Logging
 
-By default, `htrio` forwards diagnostic records to the standard `log` crate and
-stays quiet at `INFO` and `WARN` during normal requests (`WARN` is reserved for
-degraded events such as broken-route backoff, 421 eviction, early-data
-rejection, or SOCKS5 UDP failures; routine transport selection and failovers
-emit at `DEBUG`/`TRACE`).
+By default, `htrio` forwards its structured diagnostic records to the standard
+`log` crate and stays quiet at `INFO` and `WARN` during normal requests (`WARN`
+is reserved for degraded events such as broken-route backoff, 421 eviction,
+early-data rejection, or SOCKS5 UDP failures; routine transport selection and
+failovers emit at `DEBUG`/`TRACE`).
 
 Applications with their own logging pipeline can inject a per-client logger
 directly without installing a global `log` backend:
 
 ```rust,no_run
-use htrio::logging::LogLevel;
+use std::sync::Arc;
+use htrio::logging::{LogLevel, from_log};
 
 let client = htrio::Client::builder()
     .log_fn(LogLevel::Warn, |record| {
         eprintln!("[{} {}] {}", record.level(), record.target(), record);
     })
     .build()?;
+
+// Or adapt an existing `Arc<dyn log::Log>` instance:
+# fn attach_log_backend(app_logger: Arc<dyn log::Log>) -> Result<htrio::Client, htrio::Error> {
+let client = htrio::Client::builder()
+    .logger(from_log(app_logger))
+    .build()?;
+# Ok(client)
+# }
 # Ok::<(), htrio::Error>(())
 ```
 
 For full control (such as structured field routing or custom filtering),
 implement `htrio::logging::Logger` and pass it to `ClientBuilder::logger`.
-Enable the optional `http3-log` or `http3-tracing` features when deep Quinn /
-HTTP/3 frame logs are needed.
+Per-client injection captures `htrio`'s structured transport and HTTP/3 events;
+existing `log` calls elsewhere in the crate and the optional `http3-log` /
+`http3-tracing` features (for deep Quinn / HTTP/3 frame logs) continue to emit
+through their respective process-global `log` or `tracing` backends.
 
 ## TLS
 

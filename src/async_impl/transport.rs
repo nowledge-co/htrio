@@ -51,7 +51,7 @@ mod http3 {
     use crate::alt_svc::AltSvcCache;
     use crate::error::{self, BoxError};
     use crate::http3::{RecoveryReason, TransportInfo, TransportSelection};
-    use crate::logging::{sanitize_origin, ClientLogger, LogLevel};
+    use crate::logging::{classify_error, sanitize_origin, ClientLogger, LogLevel};
     use crate::proxy::Matcher;
     use crate::Body;
 
@@ -467,12 +467,17 @@ mod http3 {
                         if self.logger.is_enabled(LogLevel::Debug, LOG_TARGET) {
                             let origin_str = sanitize_origin(origin);
                             let alt_str = alternative.authority.as_str();
+                            let reason = classify_error(&error);
                             self.logger.emit(
                                 LogLevel::Debug,
                                 LOG_TARGET,
                                 "h3_prepare_failed",
-                                &[("origin", origin_str.as_str()), ("alternative", alt_str)],
-                                format_args!("HTTP/3 candidate preparation failed: {error}"),
+                                &[
+                                    ("origin", origin_str.as_str()),
+                                    ("alternative", alt_str),
+                                    ("reason", reason),
+                                ],
+                                format_args!("HTTP/3 candidate preparation failed"),
                             );
                         }
                         failed.push(alternative.authority);

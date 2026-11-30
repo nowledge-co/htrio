@@ -493,6 +493,9 @@ impl ClientBuilder {
     }
 
     /// Inject a custom per-client [`Logger`](crate::logging::Logger) sink.
+    ///
+    /// Receives `htrio`'s structured diagnostic events; see
+    /// [`crate::ClientBuilder::logger`] and [`crate::logging::from_log`] for details.
     pub fn logger(self, logger: Arc<dyn crate::logging::Logger>) -> ClientBuilder {
         self.with_inner(|inner| inner.logger(logger))
     }
