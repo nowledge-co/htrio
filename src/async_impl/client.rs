@@ -297,6 +297,7 @@ struct Config {
     http3_connect_timeout: Duration,
     dns_overrides: HashMap<String, Vec<SocketAddr>>,
     dns_resolver: Option<Arc<dyn Resolve>>,
+    logger: Option<Arc<dyn crate::logging::Logger>>,
 
     #[cfg(unix)]
     unix_socket: Option<Arc<std::path::Path>>,
@@ -439,6 +440,7 @@ impl ClientBuilder {
                 #[cfg(feature = "http3")]
                 http3_connect_timeout: Duration::from_secs(1),
                 dns_resolver: None,
+                logger: None,
                 #[cfg(unix)]
                 unix_socket: None,
                 #[cfg(target_os = "windows")]
@@ -461,6 +463,8 @@ impl ClientBuilder {
         if let Some(err) = config.error {
             return Err(err);
         }
+
+        let client_logger = crate::logging::ClientLogger::new(config.logger);
 
         let mut proxies = config.proxies;
         if config.auto_sys_proxy {
@@ -598,7 +602,8 @@ impl ClientBuilder {
                         local_address,
                         transport_config,
                         h3_client_config,
-                    );
+                    )
+                    .map(|connector| connector.with_logger(client_logger.clone()));
 
                     match res {
                         Ok(connector) => Ok(Some(connector)),
@@ -1151,7 +1156,10 @@ impl ClientBuilder {
             proxies: proxies.clone(),
             connect_timeout: config.connect_timeout,
             alternative_timeout: config.http3_connect_timeout,
+            logger: client_logger,
         };
+        #[cfg(not(feature = "http3"))]
+        let _ = client_logger;
         let hyper_service = HyperService {
             hyper: hyper_client,
             #[cfg(feature = "http3")]
@@ -1721,6 +1729,30 @@ impl ClientBuilder {
     pub fn alt_svc_cache(mut self, cache: Arc<crate::alt_svc::AltSvcCache>) -> ClientBuilder {
         self.config.alt_svc_cache = cache;
         self
+    }
+
+    /// Inject a custom per-client [`Logger`](crate::logging::Logger) sink.
+    ///
+    /// When set, `htrio` dispatches its structured diagnostic events directly to this logger
+    /// instead of the global `log` crate, allowing applications such as Nowledge Mem to route
+    /// client events into their own logging pipeline without installing a global `log` logger.
+    ///
+    /// Normal requests remain silent at `Info` and `Warn`; degraded events (broken-route
+    /// backoff, 421 eviction, early-data rejection, SOCKS5 failures) emit at `Warn`, and
+    /// detailed transport selection / failover diagnostics emit at `Debug` and `Trace`.
+    pub fn logger(mut self, logger: Arc<dyn crate::logging::Logger>) -> ClientBuilder {
+        self.config.logger = Some(logger);
+        self
+    }
+
+    /// Inject a closure-based per-client logger filtered by `max_level`.
+    ///
+    /// Convenience wrapper around [`Self::logger`] and [`crate::logging::fn_logger`].
+    pub fn log_fn<F>(self, max_level: crate::logging::LogLevel, f: F) -> ClientBuilder
+    where
+        F: Fn(&crate::logging::LogRecord<'_>) + Send + Sync + 'static,
+    {
+        self.logger(crate::logging::fn_logger(max_level, f))
     }
 
     /// Limit connection establishment to an advertised HTTP/3 alternative.
