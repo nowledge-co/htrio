@@ -109,7 +109,11 @@ impl AltSvcCache {
 
     /// Remove every cached alternative, including persistent alternatives.
     pub fn clear(&self) {
-        self.inner.lock().unwrap().origins.clear();
+        self.inner
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .origins
+            .clear();
     }
 
     /// Discard expired alternatives and those without `persist=1`.
@@ -118,7 +122,7 @@ impl AltSvcCache {
     /// Persistent alternatives keep their existing expiry. Client route failure state resets.
     pub fn network_changed(&self) {
         let now = Instant::now();
-        let mut state = self.inner.lock().unwrap();
+        let mut state = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         state.generation = state.generation.wrapping_add(1);
         state.origins.retain(|_, entry| {
             entry.observed_connect_time = None;
@@ -131,7 +135,7 @@ impl AltSvcCache {
 
     /// Return the number of origins with unexpired alternatives.
     pub fn len(&self) -> usize {
-        let mut state = self.inner.lock().unwrap();
+        let mut state = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         prune(&mut state, Instant::now());
         state.origins.len()
     }
@@ -145,7 +149,7 @@ impl AltSvcCache {
     pub fn snapshot(&self) -> Vec<Record> {
         let now = Instant::now();
         let wall = SystemTime::now();
-        let mut state = self.inner.lock().unwrap();
+        let mut state = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         prune(&mut state, now);
         state
             .origins
@@ -202,7 +206,7 @@ impl AltSvcCache {
                 alternatives.push(alt);
             }
         }
-        let mut state = self.inner.lock().unwrap();
+        let mut state = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         prune(&mut state, now);
         for (origin, alternatives) in grouped {
             if state.origins.len() >= self.capacity && !state.origins.contains_key(&origin) {
@@ -229,7 +233,10 @@ impl AltSvcCache {
     }
 
     pub(crate) fn generation(&self) -> u64 {
-        self.inner.lock().unwrap().generation
+        self.inner
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .generation
     }
 
     #[cfg(test)]
@@ -241,7 +248,7 @@ impl AltSvcCache {
         let Some(key) = origin_key(origin) else {
             return (Vec::new(), MAX_TCP_RACE_DELAY);
         };
-        let mut state = self.inner.lock().unwrap();
+        let mut state = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         let Some(entry) = state.origins.get_mut(&key) else {
             return (Vec::new(), MAX_TCP_RACE_DELAY);
         };
@@ -277,7 +284,7 @@ impl AltSvcCache {
         let Some(key) = origin_key(origin) else {
             return;
         };
-        let mut state = self.inner.lock().unwrap();
+        let mut state = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         if state.generation != generation {
             return;
         }
@@ -290,7 +297,7 @@ impl AltSvcCache {
     pub(crate) fn get(&self, origin: &Uri) -> Option<Alternative> {
         let key = origin_key(origin)?;
         let now = Instant::now();
-        let mut state = self.inner.lock().unwrap();
+        let mut state = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         prune(&mut state, now);
         state
             .origins
@@ -311,7 +318,13 @@ impl AltSvcCache {
         let Some(key) = origin_key(origin) else {
             return;
         };
-        if let Some(entry) = self.inner.lock().unwrap().origins.get_mut(&key) {
+        if let Some(entry) = self
+            .inner
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .origins
+            .get_mut(&key)
+        {
             for alt in &mut entry.alternatives {
                 if alt.authority == alternative.authority {
                     alt.broken_until = Some(Instant::now() + BROKEN_BACKOFF);
@@ -324,7 +337,7 @@ impl AltSvcCache {
         let Some(key) = origin_key(origin) else {
             return;
         };
-        let mut state = self.inner.lock().unwrap();
+        let mut state = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(entry) = state.origins.get_mut(&key) {
             entry
                 .alternatives
@@ -390,7 +403,7 @@ impl AltSvcCache {
             }
         }
 
-        let mut state = self.inner.lock().unwrap();
+        let mut state = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         prune(&mut state, now);
         // A new field replaces the complete set, even if none of its protocols
         // are supported. Re-advertising a broken endpoint must not erase backoff.
@@ -918,5 +931,22 @@ mod tests {
             cache.candidates_with_race_delay(&origin).1,
             MIN_TCP_RACE_DELAY
         );
+    }
+
+    #[test]
+    fn poisoned_alt_svc_mutex_recovers_without_panicking() {
+        let cache = Arc::new(AltSvcCache::new());
+        let poison_target = Arc::clone(&cache);
+        let _ = std::thread::spawn(move || {
+            let _guard = poison_target.inner.lock().unwrap();
+            panic!("simulated panic while holding AltSvcCache lock");
+        })
+        .join();
+        assert!(cache.inner.is_poisoned());
+        let origin: Uri = "https://poison.test/".parse().unwrap();
+        let mut headers = HeaderMap::new();
+        headers.insert("alt-svc", "h3=\":443\"; ma=60".parse().unwrap());
+        cache.observe(&origin, StatusCode::OK, &headers, Duration::ZERO);
+        assert_eq!(cache.candidates(&origin).len(), 1);
     }
 }
