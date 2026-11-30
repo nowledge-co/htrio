@@ -684,6 +684,184 @@ async fn happy_eyeballs_fails_fast_past_refused_first_candidate() {
 }
 
 #[tokio::test]
+async fn inflight_h3_response_after_network_changed_does_not_shorten_tcp_race_delay() {
+    use http_body_util::Full;
+    use hyper::service::service_fn;
+    use hyper_util::rt::{TokioExecutor, TokioIo};
+    use hyper_util::server::conn::auto;
+    use tokio::net::TcpListener;
+    use tokio_rustls::TlsAcceptor;
+
+    let identity = rcgen::generate_simple_self_signed(vec!["origin.test".to_string()]).unwrap();
+    let cert = identity.cert.der().clone();
+    let key = rustls::pki_types::PrivateKeyDer::from(rustls::pki_types::PrivatePkcs8KeyDer::from(
+        identity.signing_key.serialize_der(),
+    ));
+
+    let mut quic_tls = rustls::ServerConfig::builder_with_provider(Arc::new(
+        rustls::crypto::aws_lc_rs::default_provider(),
+    ))
+    .with_protocol_versions(&[&rustls::version::TLS13])
+    .unwrap()
+    .with_no_client_auth()
+    .with_single_cert(vec![cert.clone()], key.clone_key())
+    .unwrap();
+    quic_tls.alpn_protocols = vec![b"h3".to_vec()];
+    let quic_config = quinn::ServerConfig::with_crypto(Arc::new(
+        quinn::crypto::rustls::QuicServerConfig::try_from(quic_tls).unwrap(),
+    ));
+    let h3_endpoint = quinn::Endpoint::server(quic_config, "127.0.0.1:0".parse().unwrap()).unwrap();
+    let h3_port = h3_endpoint.local_addr().unwrap().port();
+
+    let (entered_tx, entered_rx) = tokio::sync::oneshot::channel::<()>();
+    let (release_tx, release_rx) = tokio::sync::oneshot::channel::<()>();
+    let entered_tx = Arc::new(std::sync::Mutex::new(Some(entered_tx)));
+    let release_rx = Arc::new(std::sync::Mutex::new(Some(release_rx)));
+    let alt_header = format!("h3=\":{h3_port}\"; ma=3600; persist=1");
+    let h3_alt = alt_header.clone();
+
+    let h3_task = tokio::spawn(async move {
+        let mut conn_idx = 0usize;
+        while let Some(incoming) = h3_endpoint.accept().await {
+            let idx = conn_idx;
+            conn_idx += 1;
+            let entered_tx = entered_tx.clone();
+            let release_rx = release_rx.clone();
+            let h3_alt = h3_alt.clone();
+            tokio::spawn(async move {
+                // On the new network generation's connection, delay the healthy QUIC handshake
+                // by 140 ms (between the 75 ms adaptive floor and the 250 ms unmeasured ceiling).
+                if idx >= 1 {
+                    tokio::time::sleep(Duration::from_millis(140)).await;
+                }
+                let Ok(conn) = incoming.await else { return };
+                let Ok(mut h3_conn) =
+                    h3::server::Connection::<_, Bytes>::new(h3_quinn::Connection::new(conn)).await
+                else {
+                    return;
+                };
+                while let Ok(Some(resolver)) = h3_conn.accept().await {
+                    let entered_tx = entered_tx.clone();
+                    let release_rx = release_rx.clone();
+                    let h3_alt = h3_alt.clone();
+                    tokio::spawn(async move {
+                        let Ok((_, mut stream)) = resolver.resolve_request().await else {
+                            return;
+                        };
+                        if idx == 0 {
+                            let tx = entered_tx.lock().unwrap().take();
+                            if let Some(tx) = tx {
+                                let _ = tx.send(());
+                            }
+                            let rx = release_rx.lock().unwrap().take();
+                            if let Some(rx) = rx {
+                                let _ = rx.await;
+                            }
+                        }
+                        let resp = Response::builder()
+                            .status(StatusCode::OK)
+                            .header("alt-svc", h3_alt)
+                            .body(())
+                            .unwrap();
+                        let _ = stream.send_response(resp).await;
+                        let _ = stream.send_data(Bytes::from_static(b"h3")).await;
+                        let _ = stream.finish().await;
+                    });
+                }
+            });
+        }
+    });
+
+    let mut tcp_tls = rustls::ServerConfig::builder_with_provider(Arc::new(
+        rustls::crypto::aws_lc_rs::default_provider(),
+    ))
+    .with_safe_default_protocol_versions()
+    .unwrap()
+    .with_no_client_auth()
+    .with_single_cert(vec![cert.clone()], key)
+    .unwrap();
+    tcp_tls.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
+    let acceptor = TlsAcceptor::from(Arc::new(tcp_tls));
+    let tcp_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let tcp_addr = tcp_listener.local_addr().unwrap();
+    let tcp_alt = alt_header.clone();
+    let tcp_task = tokio::spawn(async move {
+        while let Ok((stream, _)) = tcp_listener.accept().await {
+            let acceptor = acceptor.clone();
+            let tcp_alt = tcp_alt.clone();
+            tokio::spawn(async move {
+                let Ok(tls) = acceptor.accept(stream).await else {
+                    return;
+                };
+                let service = service_fn(move |_req| {
+                    let tcp_alt = tcp_alt.clone();
+                    async move {
+                        let resp = Response::builder()
+                            .status(StatusCode::OK)
+                            .header("alt-svc", tcp_alt)
+                            .body(Full::new(Bytes::from_static(b"tcp")))
+                            .unwrap();
+                        Ok::<_, std::convert::Infallible>(resp)
+                    }
+                });
+                let _ = auto::Builder::new(TokioExecutor::new())
+                    .serve_connection(TokioIo::new(tls), service)
+                    .await;
+            });
+        }
+    });
+
+    let client = htrio::Client::builder()
+        .no_proxy()
+        .tls_certs_only([htrio::Certificate::from_der(cert.as_ref()).unwrap()])
+        .resolve("origin.test", tcp_addr)
+        .build()
+        .unwrap();
+    let url = format!("https://origin.test:{}/", tcp_addr.port());
+
+    // Request 1 (TCP): learns persistent Alt-Svc entry.
+    let r1 = client.get(&url).send().await.unwrap();
+    assert_ne!(r1.version(), htrio::Version::HTTP_3);
+    r1.bytes().await.unwrap();
+
+    // Request 2 (H3): connects fast on generation 0, then pauses inside the handler.
+    let inflight_client = client.clone();
+    let inflight_url = url.clone();
+    let inflight = tokio::spawn(async move {
+        let resp = inflight_client.get(&inflight_url).send().await.unwrap();
+        assert_eq!(resp.version(), htrio::Version::HTTP_3);
+        resp.bytes().await.unwrap();
+    });
+
+    tokio::time::timeout(Duration::from_secs(2), entered_rx)
+        .await
+        .expect("in-flight H3 request should reach handler")
+        .unwrap();
+
+    // Network changes while Request 2 is still in flight; then Request 2 finishes.
+    client.network_changed();
+    release_tx.send(()).unwrap();
+    tokio::time::timeout(Duration::from_secs(2), inflight)
+        .await
+        .expect("in-flight H3 request should complete after network_changed")
+        .unwrap();
+
+    // Request 3 on the unmeasured new network: healthy H3 takes 140 ms while TCP is ~1 ms.
+    // Because Request 2's stale setup time was rejected, the TCP race delay stays at 250 ms
+    // and H3 wins instead of losing to a premature 75 ms TCP race.
+    let r3 = client.get(&url).send().await.unwrap();
+    assert_eq!(
+        r3.version(),
+        htrio::Version::HTTP_3,
+        "stale post-network_changed H3 response must not tighten race delay below 250 ms"
+    );
+    r3.bytes().await.unwrap();
+
+    h3_task.abort();
+    tcp_task.abort();
+}
+
+#[tokio::test]
 async fn priority_headers_and_live_updates_keep_the_response_stream_usable() {
     let server = Server::new(|request, mut stream| async move {
         assert_eq!(request.headers()["priority"], "u=1, i");

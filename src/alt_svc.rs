@@ -253,9 +253,11 @@ impl AltSvcCache {
             state.origins.remove(&key);
             return (Vec::new(), MAX_TCP_RACE_DELAY);
         }
-        // Only shorten TCP fallback delay below the 250 ms ceiling when we have
-        // observed the origin's pure QUIC handshake time; never exceed 250 ms
-        // and never let slow HTTP application responses inflate fallback delay.
+        // Shorten TCP fallback below the 250 ms ceiling only when we have an
+        // observed route setup time (DNS + proxy negotiation + QUIC setup,
+        // excluding 0-RTT early-data connections) from the current network
+        // generation; never exceed 250 ms and never let slow HTTP application
+        // responses inflate fallback delay.
         let race_delay = entry
             .observed_connect_time
             .map_or(MAX_TCP_RACE_DELAY, |connect_time| {
@@ -266,11 +268,19 @@ impl AltSvcCache {
         (entry.alternatives.clone(), race_delay)
     }
 
-    pub(crate) fn observe_connect_time(&self, origin: &Uri, connect_time: Duration) {
+    pub(crate) fn observe_connect_time(
+        &self,
+        origin: &Uri,
+        connect_time: Duration,
+        generation: u64,
+    ) {
         let Some(key) = origin_key(origin) else {
             return;
         };
         let mut state = self.inner.lock().unwrap();
+        if state.generation != generation {
+            return;
+        }
         if let Some(entry) = state.origins.get_mut(&key) {
             entry.observed_connect_time = Some(connect_time);
         }
@@ -858,29 +868,30 @@ mod tests {
             MAX_TCP_RACE_DELAY
         );
 
-        // Fast observed QUIC handshake tightens fallback delay down to 75 ms floor.
-        cache.observe_connect_time(&origin, Duration::from_millis(15));
+        // Fast observed route setup time tightens fallback delay down to 75 ms floor.
+        let gen0 = cache.generation();
+        cache.observe_connect_time(&origin, Duration::from_millis(15), gen0);
         assert_eq!(
             cache.candidates_with_race_delay(&origin).1,
             MIN_TCP_RACE_DELAY
         );
 
-        // A later slow application response preserves the observed handshake delay.
+        // A later slow application response preserves the observed setup time.
         cache.observe(&origin, StatusCode::OK, &headers, Duration::from_secs(10));
         assert_eq!(
             cache.candidates_with_race_delay(&origin).1,
             MIN_TCP_RACE_DELAY
         );
 
-        // Medium handshake scales linearly (3x) within [75 ms, 250 ms].
-        cache.observe_connect_time(&origin, Duration::from_millis(50));
+        // Medium setup time scales linearly (3x) within [75 ms, 250 ms].
+        cache.observe_connect_time(&origin, Duration::from_millis(50), gen0);
         assert_eq!(
             cache.candidates_with_race_delay(&origin).1,
             Duration::from_millis(150)
         );
 
-        // High-RTT handshake is strictly capped at 250 ms (never regresses fallback).
-        cache.observe_connect_time(&origin, Duration::from_millis(200));
+        // High-RTT setup time is strictly capped at 250 ms (never regresses fallback).
+        cache.observe_connect_time(&origin, Duration::from_millis(200), gen0);
         assert_eq!(
             cache.candidates_with_race_delay(&origin).1,
             MAX_TCP_RACE_DELAY
@@ -890,6 +901,22 @@ mod tests {
         assert_eq!(
             cache.candidates_with_race_delay(&origin).1,
             MAX_TCP_RACE_DELAY
+        );
+
+        // A stale response from the previous network generation must not write back
+        // into the persistent origin entry after network_changed().
+        cache.observe_connect_time(&origin, Duration::from_millis(10), gen0);
+        assert_eq!(
+            cache.candidates_with_race_delay(&origin).1,
+            MAX_TCP_RACE_DELAY
+        );
+
+        // Observations from the new generation do take effect.
+        let gen1 = cache.generation();
+        cache.observe_connect_time(&origin, Duration::from_millis(10), gen1);
+        assert_eq!(
+            cache.candidates_with_race_delay(&origin).1,
+            MIN_TCP_RACE_DELAY
         );
     }
 }

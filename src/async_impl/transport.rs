@@ -327,7 +327,7 @@ mod http3 {
                                             TransportSelection::AltSvc
                                         },
                                     );
-                                    self.observe(&origin, &response, started);
+                                    self.observe(&origin, &response, started, generation);
                                     return Ok(response);
                                 }
                                 Err(error) => return Err(error::request(error)),
@@ -360,7 +360,7 @@ mod http3 {
                                     );
                                 }
                             }
-                            self.observe(&origin, &response, started);
+                            self.observe(&origin, &response, started, generation);
                             return Ok(response);
                         }
                     }
@@ -377,7 +377,7 @@ mod http3 {
                     .await
                     .map_err(error::request)?;
                 self.annotate(&mut response, started, TransportSelection::ExplicitHttp3);
-                self.observe(&origin, &response, started);
+                self.observe(&origin, &response, started, generation);
                 return Ok(response);
             }
 
@@ -387,7 +387,7 @@ mod http3 {
                 .map_err(error::request)?
                 .map(boxed);
             self.annotate(&mut response, started, tcp_selection);
-            self.observe(&origin, &response, started);
+            self.observe(&origin, &response, started, generation);
             Ok(response)
         }
 
@@ -552,7 +552,13 @@ mod http3 {
             response.extensions_mut().insert(info);
         }
 
-        fn observe(&self, origin: &Uri, response: &Response<ResponseBody>, started: Instant) {
+        fn observe(
+            &self,
+            origin: &Uri,
+            response: &Response<ResponseBody>,
+            started: Instant,
+            generation: u64,
+        ) {
             if self.discover {
                 self.cache.observe(
                     origin,
@@ -560,8 +566,17 @@ mod http3 {
                     response.headers(),
                     started.elapsed(),
                 );
+                // Record route setup time (DNS + proxy negotiation + QUIC setup) only for
+                // connections without early data (whose connect_time can finish before TLS
+                // confirmation) and only when the response belongs to the current network
+                // generation.
                 if let Some(info) = response.extensions().get::<crate::http3::ConnectionInfo>() {
-                    self.cache.observe_connect_time(origin, info.connect_time());
+                    if !info.used_early_data()
+                        && info.early_data_status() == crate::http3::EarlyDataStatus::NotAttempted
+                    {
+                        self.cache
+                            .observe_connect_time(origin, info.connect_time(), generation);
+                    }
                 }
             }
         }
