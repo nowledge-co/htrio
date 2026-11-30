@@ -1210,6 +1210,43 @@ where
         Ok(())
     }
 
+    pub(crate) fn try_send_data_and_finish(&mut self, buf: B) -> Result<bool, StreamError> {
+        let frame = Frame::Data(buf);
+        self.stream
+            .send_data(frame)
+            .map_err(|e| self.handle_quic_stream_error(e))?;
+        let waker = std::task::Waker::noop();
+        let mut cx = Context::from_waker(waker);
+        match self.stream.poll_ready(&mut cx) {
+            Poll::Pending => return Ok(false),
+            Poll::Ready(Err(e)) => return Err(self.handle_quic_stream_error(e)),
+            Poll::Ready(Ok(())) => {}
+        }
+        if self.send_grease_frame {
+            self.stream
+                .send_data(Frame::Grease)
+                .map_err(|e| self.handle_quic_stream_error(e))?;
+            self.send_grease_frame = false;
+            match self.stream.poll_ready(&mut cx) {
+                Poll::Pending => return Ok(false),
+                Poll::Ready(Err(e)) => return Err(self.handle_quic_stream_error(e)),
+                Poll::Ready(Ok(())) => {}
+            }
+        }
+        match self.stream.poll_finish(&mut cx) {
+            Poll::Pending => Ok(false),
+            Poll::Ready(Err(e)) => Err(self.handle_quic_stream_error(e)),
+            Poll::Ready(Ok(())) => Ok(true),
+        }
+    }
+
+    pub(crate) async fn flush_and_finish(&mut self) -> Result<(), StreamError> {
+        future::poll_fn(|cx| self.stream.poll_ready(cx))
+            .await
+            .map_err(|e| self.handle_quic_stream_error(e))?;
+        self.finish().await
+    }
+
     /// Send trailers without closing the stream; the caller must also call `finish`.
     #[cfg_attr(feature = "tracing", instrument(skip_all, level = "trace"))]
     pub async fn send_trailers(&mut self, trailers: HeaderMap) -> Result<(), StreamError> {

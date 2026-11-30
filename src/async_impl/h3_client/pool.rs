@@ -453,6 +453,8 @@ pub struct PoolClient {
     pub(super) info: crate::http3::ConnectionInfo,
 }
 
+const MAX_INLINE_REUSABLE_BODY_BYTES: usize = 64 * 1024;
+
 impl PoolClient {
     pub(crate) fn route(&self) -> super::Route {
         super::Route {
@@ -563,21 +565,21 @@ impl PoolClient {
         }
         let expected_upload = content_length(&head.headers)?;
         let head_request = head.method == http::Method::HEAD;
-        let mut wire = Request::new(());
-        *wire.method_mut() = head.method.clone();
-        *wire.uri_mut() = head.uri.clone();
-        *wire.version_mut() = head.version;
-        *wire.headers_mut() = head.headers.clone();
-        *wire.extensions_mut() = head.extensions.clone();
-        let stream = match self.inner.send_request_with_recovery(wire).await {
+        let wire = Request::from_parts(head, ());
+        let stream = match self.inner.send_request_or_return(wire).await {
             Ok(stream) => stream,
-            Err(error) if error.is_request_not_sent() => {
-                // This error is raised before opening a stream or consuming the
-                // source body. Return ownership for a bounded reconnect attempt.
-                *request = Some(Request::from_parts(head, req_body));
+            Err(err) => {
+                let (returned, error) = *err;
+                if error.is_request_not_sent() {
+                    if let Some(wire) = returned {
+                        // This error is raised before opening a stream or consuming the
+                        // source body. Return ownership for a bounded reconnect attempt.
+                        let (head, ()) = wire.into_parts();
+                        *request = Some(Request::from_parts(head, req_body));
+                    }
+                }
                 return Err(error.into());
             }
-            Err(error) => return Err(error.into()),
         };
         let reused = self
             .info
@@ -601,16 +603,61 @@ impl PoolClient {
             empty_finish = Some(finish_empty_send(send_guard));
             (None, None, false)
         } else {
-            let upload = SendGuard {
-                stream: send,
-                finished: false,
-            };
-            let (tx, rx) = oneshot::channel::<Result<(), BoxError>>();
-            let task = tokio::spawn(async move {
-                let result = send_body(upload, req_body, expected_upload).await;
-                let _ = tx.send(result);
-            });
-            (Some(rx), Some(UploadTask(task.abort_handle())), false)
+            match req_body.into_reusable() {
+                Ok(bytes) if bytes.len() <= MAX_INLINE_REUSABLE_BODY_BYTES => {
+                    if expected_upload.is_some_and(|length| length != bytes.len() as u64) {
+                        return Err("request Content-Length does not match the body".into());
+                    }
+                    let mut send_guard = SendGuard {
+                        stream: send,
+                        finished: false,
+                    };
+                    match send_guard.stream.try_send_data_and_finish(bytes) {
+                        Ok(true) => {
+                            send_guard.finished = true;
+                            (None, None, true)
+                        }
+                        Ok(false) => {
+                            let (tx, rx) = oneshot::channel::<Result<(), BoxError>>();
+                            let task = tokio::spawn(async move {
+                                let result = finish_pending_send(send_guard).await;
+                                let _ = tx.send(result);
+                            });
+                            (Some(rx), Some(UploadTask(task.abort_handle())), false)
+                        }
+                        Err(error) if is_stop_sending(&error) => {
+                            send_guard.finished = true;
+                            (None, None, true)
+                        }
+                        Err(error) => return Err(error.into()),
+                    }
+                }
+                Ok(bytes) => {
+                    let upload = SendGuard {
+                        stream: send,
+                        finished: false,
+                    };
+                    let (tx, rx) = oneshot::channel::<Result<(), BoxError>>();
+                    let task = tokio::spawn(async move {
+                        let result =
+                            send_body(upload, Body::reusable(bytes), expected_upload).await;
+                        let _ = tx.send(result);
+                    });
+                    (Some(rx), Some(UploadTask(task.abort_handle())), false)
+                }
+                Err(req_body) => {
+                    let upload = SendGuard {
+                        stream: send,
+                        finished: false,
+                    };
+                    let (tx, rx) = oneshot::channel::<Result<(), BoxError>>();
+                    let task = tokio::spawn(async move {
+                        let result = send_body(upload, req_body, expected_upload).await;
+                        let _ = tx.send(result);
+                    });
+                    (Some(rx), Some(UploadTask(task.abort_handle())), false)
+                }
+            }
         };
         let mut empty_finish = std::pin::pin!(empty_finish);
         let mut informational = 0;
@@ -740,6 +787,16 @@ impl Drop for SendGuard {
 
 async fn finish_empty_send(mut send: SendGuard) -> Result<(), BoxError> {
     if let Err(error) = send.stream.finish().await {
+        if !is_stop_sending(&error) {
+            return Err(error.into());
+        }
+    }
+    send.finished = true;
+    Ok(())
+}
+
+async fn finish_pending_send(mut send: SendGuard) -> Result<(), BoxError> {
+    if let Err(error) = send.stream.flush_and_finish().await {
         if !is_stop_sending(&error) {
             return Err(error.into());
         }

@@ -1041,3 +1041,312 @@ async fn waiter_invalidated_by_network_change_recomputes_ech_policy_across_multi
     h3_b_task.abort();
     tcp_task.abort();
 }
+
+/// Helper that creates an H3 server with an optional custom stream receive window to
+/// deterministically exercise QUIC flow-control backpressure on small reusable POST bodies.
+fn make_h3_endpoint_with_window(
+    cert: rustls::pki_types::CertificateDer<'static>,
+    key: rustls::pki_types::PrivateKeyDer<'static>,
+    stream_receive_window: Option<u32>,
+) -> quinn::Endpoint {
+    let mut tls = rustls::ServerConfig::builder_with_provider(Arc::new(
+        rustls::crypto::aws_lc_rs::default_provider(),
+    ))
+    .with_protocol_versions(&[&rustls::version::TLS13])
+    .unwrap()
+    .with_no_client_auth()
+    .with_single_cert(vec![cert], key)
+    .unwrap();
+    tls.alpn_protocols = vec![b"h3".to_vec()];
+    let mut quic = quinn::ServerConfig::with_crypto(Arc::new(
+        quinn::crypto::rustls::QuicServerConfig::try_from(tls).unwrap(),
+    ));
+    if let Some(window) = stream_receive_window {
+        let mut transport = quinn::TransportConfig::default();
+        transport.stream_receive_window(quinn::VarInt::from_u32(window));
+        quic.transport_config(Arc::new(transport));
+    }
+    quinn::Endpoint::server(quic, "127.0.0.1:0".parse().unwrap()).unwrap()
+}
+
+/// Verifies BOTH the inline single-chunk reusable POST fast path (small JSON payload) AND the
+/// flow-control-blocked fallback (`try_send_data_and_finish -> Ok(false)` -> `finish_pending_send`)
+/// under a tiny 256-byte peer stream receive window with full-duplex early response headers.
+#[tokio::test]
+async fn reusable_post_body_inline_and_flow_control_fallback_preserve_full_duplex_echo() {
+    use bytes::Buf as _;
+
+    let (cert, key) = make_cert();
+    let endpoint = make_h3_endpoint_with_window(cert.clone(), key, Some(256));
+    let addr = endpoint.local_addr().unwrap();
+
+    let server_task = tokio::spawn(async move {
+        while let Some(incoming) = endpoint.accept().await {
+            tokio::spawn(async move {
+                let Ok(conn) = incoming.await else { return };
+                let Ok(mut h3_conn) =
+                    h3::server::Connection::<_, Bytes>::new(h3_quinn::Connection::new(conn)).await
+                else {
+                    return;
+                };
+                while let Ok(Some(resolver)) = h3_conn.accept().await {
+                    tokio::spawn(async move {
+                        let Ok((req, mut stream)) = resolver.resolve_request().await else {
+                            return;
+                        };
+                        let tag = req
+                            .headers()
+                            .get("x-req-tag")
+                            .and_then(|v| v.to_str().ok())
+                            .unwrap_or("")
+                            .to_owned();
+                        // Send 200 OK headers BEFORE reading the request body (full-duplex!).
+                        let _ = stream
+                            .send_response(
+                                Response::builder()
+                                    .status(StatusCode::OK)
+                                    .header("x-echo-tag", tag)
+                                    .body(())
+                                    .unwrap(),
+                            )
+                            .await;
+                        let mut received = Vec::new();
+                        while let Ok(Some(mut chunk)) = stream.recv_data().await {
+                            while chunk.has_remaining() {
+                                let slice = chunk.chunk();
+                                received.extend_from_slice(slice);
+                                let len = slice.len();
+                                chunk.advance(len);
+                            }
+                        }
+                        let _ = stream.send_data(Bytes::from(received)).await;
+                        let _ = stream.finish().await;
+                    });
+                }
+            });
+        }
+    });
+
+    let client = htrio::Client::builder()
+        .no_proxy()
+        .http3_prior_knowledge()
+        .tls_certs_only([htrio::Certificate::from_der(cert.as_ref()).unwrap()])
+        .resolve("origin.test", addr)
+        .build()
+        .unwrap();
+    let url = format!("https://origin.test:{}/echo", addr.port());
+
+    // 1. Tiny reusable body (fits in the 256-byte window -> synchronous inline fast path).
+    let small_payload = br#"{"op":"ping","ok":true}"#.to_vec();
+    let resp_small = client
+        .post(&url)
+        .header("x-req-tag", "small-inline")
+        .body(small_payload.clone())
+        .send()
+        .await
+        .expect("small inline POST must succeed");
+    assert_eq!(resp_small.version(), htrio::Version::HTTP_3);
+    assert_eq!(resp_small.status(), StatusCode::OK);
+    assert_eq!(
+        resp_small.headers().get("x-echo-tag").unwrap(),
+        "small-inline"
+    );
+    assert_eq!(resp_small.bytes().await.unwrap().as_ref(), small_payload);
+
+    // 2. 32 KiB reusable body (<= 64 KiB inline threshold, but >> 256-byte stream window ->
+    //    deterministically triggers Ok(false) fallback to finish_pending_send while the server
+    //    sends 200 OK headers early before draining the request body).
+    let medium_payload: Vec<u8> = (0..(32 * 1024)).map(|i| (i % 251) as u8).collect();
+    let resp_medium = tokio::time::timeout(
+        Duration::from_secs(5),
+        client
+            .post(&url)
+            .header("x-req-tag", "window-fallback")
+            .body(medium_payload.clone())
+            .send(),
+    )
+    .await
+    .expect("flow-control fallback POST must not stall")
+    .expect("flow-control fallback POST must succeed");
+    assert_eq!(resp_medium.version(), htrio::Version::HTTP_3);
+    assert_eq!(resp_medium.status(), StatusCode::OK);
+    assert_eq!(
+        resp_medium.headers().get("x-echo-tag").unwrap(),
+        "window-fallback"
+    );
+    let echoed = tokio::time::timeout(Duration::from_secs(5), resp_medium.bytes())
+        .await
+        .expect("echoed body read must complete")
+        .expect("echoed body must succeed");
+    assert_eq!(echoed.as_ref(), medium_payload.as_slice());
+
+    server_task.abort();
+}
+
+/// When a server with a tiny receive window rejects a reusable POST body with `STOP_SENDING`
+/// and sends `413 Payload Too Large` without reading the body, the client must cleanly surface
+/// the `413` response instead of failing the request.
+#[tokio::test]
+async fn reusable_post_body_under_tiny_window_handles_peer_stop_sending_and_error_response() {
+    let (cert, key) = make_cert();
+    let endpoint = make_h3_endpoint_with_window(cert.clone(), key, Some(256));
+    let addr = endpoint.local_addr().unwrap();
+
+    let server_task = tokio::spawn(async move {
+        while let Some(incoming) = endpoint.accept().await {
+            tokio::spawn(async move {
+                let Ok(conn) = incoming.await else { return };
+                let Ok(mut h3_conn) =
+                    h3::server::Connection::<_, Bytes>::new(h3_quinn::Connection::new(conn)).await
+                else {
+                    return;
+                };
+                while let Ok(Some(resolver)) = h3_conn.accept().await {
+                    tokio::spawn(async move {
+                        let Ok((_, mut stream)) = resolver.resolve_request().await else {
+                            return;
+                        };
+                        stream.stop_sending(h3::error::Code::H3_NO_ERROR);
+                        let _ = stream
+                            .send_response(
+                                Response::builder()
+                                    .status(StatusCode::PAYLOAD_TOO_LARGE)
+                                    .body(())
+                                    .unwrap(),
+                            )
+                            .await;
+                        let _ = stream.send_data(Bytes::from_static(b"too-large")).await;
+                        let _ = stream.finish().await;
+                    });
+                }
+            });
+        }
+    });
+
+    let client = htrio::Client::builder()
+        .no_proxy()
+        .http3_prior_knowledge()
+        .tls_certs_only([htrio::Certificate::from_der(cert.as_ref()).unwrap()])
+        .resolve("origin.test", addr)
+        .build()
+        .unwrap();
+    let url = format!("https://origin.test:{}/reject", addr.port());
+
+    let payload = vec![b'x'; 32 * 1024];
+    let resp = tokio::time::timeout(
+        Duration::from_secs(5),
+        client.post(&url).body(payload).send(),
+    )
+    .await
+    .expect("rejected POST must not stall")
+    .expect("STOP_SENDING + 413 must surface HTTP response cleanly");
+    assert_eq!(resp.version(), htrio::Version::HTTP_3);
+    assert_eq!(resp.status(), StatusCode::PAYLOAD_TOO_LARGE);
+    assert_eq!(resp.text().await.unwrap(), "too-large");
+
+    server_task.abort();
+}
+
+/// Verifies that `send_request_or_return` (zero-preclone recovery) returns the intact request
+/// headers and body on a GOAWAY-retired connection so the single bounded reconnect delivers
+/// every custom header and body byte cleanly on the fresh connection.
+#[tokio::test]
+async fn goaway_recovery_without_precloning_preserves_custom_headers_and_reusable_body() {
+    use bytes::Buf as _;
+
+    let (cert, key) = make_cert();
+    let endpoint = make_h3_endpoint(cert.clone(), key);
+    let addr = endpoint.local_addr().unwrap();
+
+    let conn_count = Arc::new(AtomicUsize::new(0));
+    let server_task = tokio::spawn({
+        let conn_count = Arc::clone(&conn_count);
+        async move {
+            while let Some(incoming) = endpoint.accept().await {
+                let conn_id = conn_count.fetch_add(1, Ordering::SeqCst) + 1;
+                tokio::spawn(async move {
+                    let Ok(conn) = incoming.await else { return };
+                    let Ok(mut h3_conn) =
+                        h3::server::Connection::<_, Bytes>::new(h3_quinn::Connection::new(conn))
+                            .await
+                    else {
+                        return;
+                    };
+                    while let Ok(Some(resolver)) = h3_conn.accept().await {
+                        let shutdown_after = conn_id == 1;
+                        tokio::spawn(async move {
+                            let Ok((req, mut stream)) = resolver.resolve_request().await else {
+                                return;
+                            };
+                            let trace = req
+                                .headers()
+                                .get("x-trace-id")
+                                .and_then(|v| v.to_str().ok())
+                                .unwrap_or("")
+                                .to_owned();
+                            let mut body = Vec::new();
+                            while let Ok(Some(mut chunk)) = stream.recv_data().await {
+                                while chunk.has_remaining() {
+                                    let s = chunk.chunk();
+                                    body.extend_from_slice(s);
+                                    let len = s.len();
+                                    chunk.advance(len);
+                                }
+                            }
+                            let _ = stream
+                                .send_response(
+                                    Response::builder()
+                                        .status(StatusCode::OK)
+                                        .header("x-conn-id", conn_id.to_string())
+                                        .header("x-trace-echo", trace)
+                                        .body(())
+                                        .unwrap(),
+                                )
+                                .await;
+                            let _ = stream.send_data(Bytes::from(body)).await;
+                            let _ = stream.finish().await;
+                        });
+                        if shutdown_after {
+                            let _ = h3_conn.shutdown(0).await;
+                        }
+                    }
+                });
+            }
+        }
+    });
+
+    let client = htrio::Client::builder()
+        .no_proxy()
+        .http3_prior_knowledge()
+        .tls_certs_only([htrio::Certificate::from_der(cert.as_ref()).unwrap()])
+        .resolve("origin.test", addr)
+        .build()
+        .unwrap();
+    let url = format!("https://origin.test:{}/goaway-post", addr.port());
+
+    // First request establishes connection #1; server immediately sends GOAWAY(0).
+    let r1 = client.get(&url).send().await.unwrap();
+    assert_eq!(r1.status(), StatusCode::OK);
+    assert_eq!(r1.headers().get("x-conn-id").unwrap(), "1");
+    let _ = r1.bytes().await.unwrap();
+
+    // Give GOAWAY a brief moment to arrive, then send a POST with custom headers & body.
+    tokio::time::sleep(Duration::from_millis(20)).await;
+    let r2 = client
+        .post(&url)
+        .header("x-trace-id", "trace-zero-clone-42")
+        .body("payload-survives-goaway")
+        .send()
+        .await
+        .expect("POST after GOAWAY must recover cleanly");
+    assert_eq!(r2.version(), htrio::Version::HTTP_3);
+    assert_eq!(r2.status(), StatusCode::OK);
+    assert_eq!(r2.headers().get("x-conn-id").unwrap(), "2");
+    assert_eq!(
+        r2.headers().get("x-trace-echo").unwrap(),
+        "trace-zero-clone-42"
+    );
+    assert_eq!(r2.text().await.unwrap(), "payload-survives-goaway");
+
+    server_task.abort();
+}

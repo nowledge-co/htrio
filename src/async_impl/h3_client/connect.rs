@@ -70,6 +70,66 @@ impl Default for H3ClientConfig {
     }
 }
 
+#[derive(Clone, Debug, Eq, PartialEq)]
+struct ServiceOriginKey {
+    host: String,
+    port: u16,
+}
+
+trait ServiceOriginLookup {
+    fn key_parts(&self) -> (&str, u16);
+}
+
+impl std::hash::Hash for ServiceOriginKey {
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        self.key_parts().hash(state);
+    }
+}
+
+impl<'a> std::borrow::Borrow<dyn ServiceOriginLookup + 'a> for ServiceOriginKey {
+    fn borrow(&self) -> &(dyn ServiceOriginLookup + 'a) {
+        self
+    }
+}
+
+impl PartialEq for dyn ServiceOriginLookup + '_ {
+    fn eq(&self, other: &Self) -> bool {
+        self.key_parts() == other.key_parts()
+    }
+}
+
+impl Eq for dyn ServiceOriginLookup + '_ {}
+
+impl std::hash::Hash for dyn ServiceOriginLookup + '_ {
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        self.key_parts().hash(state);
+    }
+}
+
+impl ServiceOriginLookup for ServiceOriginKey {
+    fn key_parts(&self) -> (&str, u16) {
+        (self.host.as_str(), self.port)
+    }
+}
+
+impl ServiceOriginLookup for (&str, u16) {
+    fn key_parts(&self) -> (&str, u16) {
+        *self
+    }
+}
+
+pub(super) struct CachedAlternative {
+    pub(super) authority: http::uri::Authority,
+    pub(super) ttl: Duration,
+    pub(super) requires_ech: bool,
+}
+
+struct CachedServices {
+    expiry: std::time::Instant,
+    endpoints: Arc<[crate::dns::ServiceEndpoint]>,
+    alternatives: Arc<[CachedAlternative]>,
+}
+
 #[derive(Clone)]
 pub(crate) struct H3Connector {
     resolver: DynResolver,
@@ -84,14 +144,7 @@ pub(crate) struct H3Connector {
     network_epoch: Arc<std::sync::atomic::AtomicU64>,
     routes:
         Arc<Mutex<std::collections::HashMap<super::pool::Key, Arc<super::session::RouteState>>>>,
-    services: Arc<
-        Mutex<
-            std::collections::HashMap<
-                String,
-                (std::time::Instant, Vec<crate::dns::ServiceEndpoint>),
-            >,
-        >,
-    >,
+    services: Arc<Mutex<std::collections::HashMap<ServiceOriginKey, CachedServices>>>,
 }
 
 impl H3Connector {
@@ -133,31 +186,27 @@ impl H3Connector {
         &self.logger
     }
 
-    fn origin_key(origin: &Uri) -> String {
-        format!(
-            "{}:{}",
-            origin.host().unwrap_or(""),
-            origin.port_u16().unwrap_or(443)
-        )
+    fn origin_parts(origin: &Uri) -> (&str, u16) {
+        (origin.host().unwrap_or(""), origin.port_u16().unwrap_or(443))
     }
 
-    pub(crate) async fn discover(
+    pub(super) async fn discover(
         &self,
         origin: &Uri,
-    ) -> Result<Vec<crate::dns::ServiceEndpoint>, BoxError> {
-        let key = Self::origin_key(origin);
-        if let Some((_, endpoints)) = self
+    ) -> Result<Arc<[CachedAlternative]>, BoxError> {
+        let lookup = Self::origin_parts(origin);
+        if let Some(entry) = self
             .services
             .lock()
-            .unwrap()
-            .get(&key)
-            .filter(|(expiry, _)| *expiry > std::time::Instant::now())
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&lookup as &dyn ServiceOriginLookup)
+            .filter(|entry| entry.expiry > std::time::Instant::now())
         {
-            return Ok(endpoints.clone());
+            return Ok(Arc::clone(&entry.alternatives));
         }
         let host = origin.host().ok_or("HTTPS origin has no host")?;
         if host.parse::<IpAddr>().is_ok() || host.starts_with('[') {
-            return Ok(Vec::new());
+            return Ok(Arc::from([]));
         }
         let epoch = self
             .network_epoch
@@ -171,7 +220,7 @@ impl H3Connector {
                 .network_epoch
                 .load(std::sync::atomic::Ordering::Relaxed)
         {
-            return Ok(Vec::new());
+            return Ok(Arc::from([]));
         }
         endpoints.truncate(16);
         for endpoint in &mut endpoints {
@@ -209,22 +258,48 @@ impl H3Connector {
             .min()
             .unwrap_or(Duration::from_secs(60))
             .min(Duration::from_secs(86_400));
-        let mut cache = self.services.lock().unwrap();
+        let alternatives: Arc<[CachedAlternative]> = endpoints
+            .iter()
+            .filter_map(|endpoint| {
+                format!("{}:{}", endpoint.target, endpoint.port)
+                    .parse()
+                    .ok()
+                    .map(|authority| CachedAlternative {
+                        authority,
+                        ttl: endpoint.ttl,
+                        requires_ech: endpoint.ech_config_list.is_some(),
+                    })
+            })
+            .collect();
+        let endpoints: Arc<[crate::dns::ServiceEndpoint]> = endpoints.into();
+        let mut cache = self.services.lock().unwrap_or_else(|e| e.into_inner());
         if epoch
             != self
                 .network_epoch
                 .load(std::sync::atomic::Ordering::Relaxed)
         {
-            return Ok(Vec::new());
+            return Ok(Arc::from([]));
         }
-        cache.retain(|_, (expiry, _)| *expiry > std::time::Instant::now());
+        let now = std::time::Instant::now();
+        cache.retain(|_, entry| entry.expiry > now);
         if cache.len() >= 256 {
             if let Some(oldest) = cache.keys().next().cloned() {
                 cache.remove(&oldest);
             }
         }
-        cache.insert(key, (std::time::Instant::now() + ttl, endpoints.clone()));
-        Ok(endpoints)
+        let key = ServiceOriginKey {
+            host: lookup.0.to_owned(),
+            port: lookup.1,
+        };
+        cache.insert(
+            key,
+            CachedServices {
+                expiry: now + ttl,
+                endpoints,
+                alternatives: Arc::clone(&alternatives),
+            },
+        );
+        Ok(alternatives)
     }
 
     fn service(
@@ -232,12 +307,13 @@ impl H3Connector {
         origin: &Uri,
         alternative: &http::uri::Authority,
     ) -> Option<crate::dns::ServiceEndpoint> {
+        let lookup = Self::origin_parts(origin);
         self.services
             .lock()
-            .unwrap()
-            .get(&Self::origin_key(origin))
-            .filter(|(expiry, _)| *expiry > std::time::Instant::now())?
-            .1
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&lookup as &dyn ServiceOriginLookup)
+            .filter(|entry| entry.expiry > std::time::Instant::now())?
+            .endpoints
             .iter()
             .find(|endpoint| {
                 endpoint.target.eq_ignore_ascii_case(alternative.host())
@@ -470,10 +546,18 @@ impl H3Connector {
         // bind on the new network without migrating a SOCKS association.
         self.network_epoch
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        *self.endpoint.lock().unwrap() = DirectEndpoint::default();
-        self.services.lock().unwrap().clear();
-        for route in self.routes.lock().unwrap().values() {
-            route.quic.lock().unwrap().take();
+        *self.endpoint.lock().unwrap_or_else(|e| e.into_inner()) = DirectEndpoint::default();
+        self.services
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clear();
+        for route in self
+            .routes
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .values()
+        {
+            route.quic.lock().unwrap_or_else(|e| e.into_inner()).take();
         }
     }
 
@@ -482,7 +566,7 @@ impl H3Connector {
     }
 
     fn endpoint(&self) -> Result<Endpoint, BoxError> {
-        let mut shared = self.endpoint.lock().unwrap();
+        let mut shared = self.endpoint.lock().unwrap_or_else(|e| e.into_inner());
         if let Some((endpoint, _)) = shared.active.as_ref() {
             return Ok(endpoint.clone());
         }

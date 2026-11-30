@@ -220,9 +220,41 @@ where
         &mut self,
         req: http::Request<()>,
     ) -> Result<RequestStream<T::BidiStream, B>, StreamError> {
+        self.send_request_or_return(req).await.map_err(|err| err.1)
+    }
+
+    /// Send a request without forcing callers to pre-clone headers, returning the
+    /// original request alongside the error whenever failure precedes stream dispatch.
+    pub async fn send_request_or_return(
+        &mut self,
+        req: http::Request<()>,
+    ) -> Result<RequestStream<T::BidiStream, B>, Box<(Option<http::Request<()>>, StreamError)>>
+    {
         if let Some(error) = self.check_peer_connection_closing() {
-            return Err(error.request_not_sent());
+            return Err(Box::new((Some(req), error.request_not_sent())));
+        }
+
+        //= https://www.rfc-editor.org/rfc/rfc9114#section-4.1
+        //= type=implication
+        //# A
+        //# client MUST send only a single request on a given stream.
+        let mut stream = match future::poll_fn(|cx| self.open.poll_open_bidi(cx)).await {
+            Ok(stream) => stream,
+            Err(e) => {
+                return Err(Box::new((
+                    Some(req),
+                    self.handle_quic_stream_error(e).request_not_sent(),
+                )));
+            }
         };
+
+        // Opening may wait for the peer's stream limit while the driver receives
+        // GOAWAY. No request bytes have been written, so reconnect remains safe.
+        if let Some(error) = self.check_peer_connection_closing() {
+            stream.stop_sending(Code::H3_REQUEST_CANCELLED.value());
+            stream.reset(Code::H3_REQUEST_CANCELLED.value());
+            return Err(Box::new((Some(req), error.request_not_sent())));
+        }
 
         let (parts, _) = req.into_parts();
         let request::Parts {
@@ -233,28 +265,20 @@ where
             ..
         } = parts;
         let priority = extensions.get::<crate::priority::Priority>().copied();
-        let headers = Header::request(method, uri, headers, extensions).map_err(|_e| {
-            self.handle_connection_error_on_stream(InternalConnectionError {
-                code: Code::H3_INTERNAL_ERROR,
-                message: "Failed to build request headers".to_string(),
-            })
-        })?;
-
-        //= https://www.rfc-editor.org/rfc/rfc9114#section-4.1
-        //= type=implication
-        //# A
-        //# client MUST send only a single request on a given stream.
-        let mut stream = future::poll_fn(|cx| self.open.poll_open_bidi(cx))
-            .await
-            .map_err(|e| self.handle_quic_stream_error(e).request_not_sent())?;
-
-        // Opening may wait for the peer's stream limit while the driver receives
-        // GOAWAY. No request bytes have been written, so reconnect remains safe.
-        if let Some(error) = self.check_peer_connection_closing() {
-            stream.stop_sending(Code::H3_REQUEST_CANCELLED.value());
-            stream.reset(Code::H3_REQUEST_CANCELLED.value());
-            return Err(error.request_not_sent());
-        }
+        let headers = match Header::request(method, uri, headers, extensions) {
+            Ok(headers) => headers,
+            Err(_e) => {
+                stream.stop_sending(Code::H3_REQUEST_CANCELLED.value());
+                stream.reset(Code::H3_REQUEST_CANCELLED.value());
+                return Err(Box::new((
+                    None,
+                    self.handle_connection_error_on_stream(InternalConnectionError {
+                        code: Code::H3_INTERNAL_ERROR,
+                        message: "Failed to build request headers".to_string(),
+                    }),
+                )));
+            }
+        };
 
         //= https://www.rfc-editor.org/rfc/rfc9114#section-4.2
         //= type=TODO
@@ -273,22 +297,24 @@ where
 
         let mut block = BytesMut::new();
         let sensitive = headers.is_sensitive();
-        let mem_size = self
-            .conn_state
-            .qpack
-            .encode(
-                stream.send_id().into_inner(),
-                &mut block,
-                headers,
-                sensitive,
-                self.settings().max_field_section_size,
-            )
-            .map_err(|_e| {
-                self.handle_connection_error_on_stream(InternalConnectionError {
-                    code: Code::H3_INTERNAL_ERROR,
-                    message: "Failed to encode headers".to_string(),
-                })
-            })?;
+        let mem_size = match self.conn_state.qpack.encode(
+            stream.send_id().into_inner(),
+            &mut block,
+            headers,
+            sensitive,
+            self.settings().max_field_section_size,
+        ) {
+            Ok(mem_size) => mem_size,
+            Err(_e) => {
+                return Err(Box::new((
+                    None,
+                    self.handle_connection_error_on_stream(InternalConnectionError {
+                        code: Code::H3_INTERNAL_ERROR,
+                        message: "Failed to encode headers".to_string(),
+                    }),
+                )));
+            }
+        };
 
         //= https://www.rfc-editor.org/rfc/rfc9114#section-4.2.2
         //# An implementation that
@@ -300,15 +326,18 @@ where
         //# invalid based on its current understanding of the peer's settings.
         let peer_max_field_section_size = self.settings().max_field_section_size;
         if mem_size > peer_max_field_section_size {
-            return Err(StreamError::HeaderTooBig {
-                actual_size: mem_size,
-                max_size: peer_max_field_section_size,
-            });
+            return Err(Box::new((
+                None,
+                StreamError::HeaderTooBig {
+                    actual_size: mem_size,
+                    max_size: peer_max_field_section_size,
+                },
+            )));
         }
 
-        stream::write(&mut stream, Frame::Headers(block.freeze()))
-            .await
-            .map_err(|e| self.handle_quic_stream_error(e))?;
+        if let Err(e) = stream::write(&mut stream, Frame::Headers(block.freeze())).await {
+            return Err(Box::new((None, self.handle_quic_stream_error(e))));
+        }
 
         let request_stream = RequestStream {
             pending_response: None,

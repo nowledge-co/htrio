@@ -157,6 +157,14 @@ impl Body {
         }
     }
 
+    #[cfg(feature = "http3")]
+    pub(crate) fn into_reusable(self) -> Result<Bytes, Self> {
+        match self.inner {
+            Inner::Reusable(bytes) => Ok(bytes),
+            Inner::Streaming(_) => Err(self),
+        }
+    }
+
     #[cfg(feature = "multipart")]
     pub(crate) fn content_length(&self) -> Option<u64> {
         match self.inner {
