@@ -86,68 +86,149 @@ impl H3Client {
         allow_early: bool,
         deadline: Option<tokio::time::Instant>,
     ) -> Result<PoolClient, BoxError> {
-        let alternative = if alternative.is_none() {
-            self.discover(origin, proxy)
-                .await
-                .into_iter()
-                .next()
+        let caller_alternative = alternative;
+        let mut retried_after_invalidation = false;
+        loop {
+            let generation = self
+                .health
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .generation;
+            let resolved_alternative = if caller_alternative.is_none() {
+                self.discover(origin, proxy)
+                    .await
+                    .into_iter()
+                    .next()
+                    .as_ref()
+                    .map(Route::from)
+            } else {
+                caller_alternative.clone()
+            };
+            let requires_ech = resolved_alternative
                 .as_ref()
-                .map(Route::from)
-        } else {
-            alternative
-        };
-        let requires_ech = alternative
-            .as_ref()
-            .is_some_and(|alternative| alternative.requires_ech);
-        let mut key = pool::extract_domain(origin)?;
-        if let Some(alternative) = alternative {
-            key.2 = alternative.authority;
-        }
-        key.3 = proxy.map(pool::ProxyKey::new);
-        let mut retried_after_cancel = false;
-        let lock = loop {
-            if let Some(mut client) = self.pool.try_pool(&key) {
-                if (!requires_ech || client.info.uses_ech())
-                    && (allow_early || client.info.early.accepted().await)
+                .is_some_and(|alternative| alternative.requires_ech);
+            let mut key = pool::extract_domain(origin)?;
+            if let Some(alternative) = resolved_alternative {
+                key.2 = alternative.authority;
+            }
+            key.3 = proxy.map(pool::ProxyKey::new);
+
+            let mut retried_after_cancel = false;
+            let invalidated = loop {
+                if self
+                    .health
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .generation
+                    != generation
                 {
-                    trace!("getting HTTP/3 client from pool with key {key:?}");
-                    return Ok(client);
+                    break true;
                 }
-                self.pool.remove(&key);
-            }
-            if let Some(client) = self.try_coalesce(origin, &key, requires_ech) {
-                return Ok(client);
-            }
-            match self.pool.connecting(&key) {
-                pool::Connecting::InProgress(waiter) => match waiter.receive().await {
-                    pool::ConnectingWaitResult::Connected(client) => {
-                        if requires_ech && !client.info.uses_ech() {
-                            return Err(
-                                "selected ECH route requires a new encrypted handshake".into()
-                            );
-                        }
+                if let Some(mut client) = self.pool.try_pool(&key) {
+                    if (!requires_ech || client.info.uses_ech())
+                        && (allow_early || client.info.early.accepted().await)
+                    {
+                        trace!("getting HTTP/3 client from pool with key {key:?}");
                         return Ok(client);
                     }
-                    pool::ConnectingWaitResult::Failed => {
-                        return Err("failed to establish HTTP/3 connection".into());
+                    self.pool.remove(&key);
+                }
+                if let Some(client) = self.try_coalesce(origin, &key, requires_ech) {
+                    return Ok(client);
+                }
+                match self.pool.connecting(&key) {
+                    pool::Connecting::InProgress(waiter) => match waiter.receive().await {
+                        pool::ConnectingWaitResult::Connected(client) => {
+                            if self
+                                .health
+                                .lock()
+                                .unwrap_or_else(|e| e.into_inner())
+                                .generation
+                                != generation
+                            {
+                                break true;
+                            }
+                            if requires_ech && !client.info.uses_ech() {
+                                return Err(
+                                    "selected ECH route requires a new encrypted handshake".into()
+                                );
+                            }
+                            return Ok(client);
+                        }
+                        pool::ConnectingWaitResult::Failed => {
+                            return Err("failed to establish HTTP/3 connection".into());
+                        }
+                        pool::ConnectingWaitResult::Invalidated => {
+                            break true;
+                        }
+                        pool::ConnectingWaitResult::Cancelled => {
+                            if self
+                                .health
+                                .lock()
+                                .unwrap_or_else(|e| e.into_inner())
+                                .generation
+                                != generation
+                            {
+                                break true;
+                            }
+                            if !retried_after_cancel {
+                                retried_after_cancel = true;
+                                continue;
+                            }
+                            return Err("failed to establish HTTP/3 connection".into());
+                        }
+                    },
+                    pool::Connecting::Acquired(lock) => {
+                        if self
+                            .health
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .generation
+                            != generation
+                        {
+                            drop(lock);
+                            break true;
+                        }
+                        return self
+                            .finish_connect(
+                                lock,
+                                key,
+                                requires_ech,
+                                generation,
+                                proxy,
+                                allow_early,
+                                deadline,
+                            )
+                            .await;
                     }
-                    pool::ConnectingWaitResult::Cancelled if !retried_after_cancel => {
-                        retried_after_cancel = true;
-                        continue;
-                    }
-                    pool::ConnectingWaitResult::Cancelled => {
-                        return Err("failed to establish HTTP/3 connection".into());
-                    }
-                },
-                pool::Connecting::Acquired(lock) => break lock,
+                }
+            };
+
+            if invalidated {
+                // If the caller supplied a route selected on the previous network (for example,
+                // a non-persistent Alt-Svc alternative), do not reuse it on the new network.
+                if caller_alternative.is_some() || retried_after_invalidation {
+                    return Err("HTTP/3 route invalidated by network change".into());
+                }
+                // For explicit HTTP/3 where discovery belongs to `prepare`, re-consult
+                // discovery against the new network (including any updated ECH requirement).
+                retried_after_invalidation = true;
+                continue;
             }
-        };
+        }
+    }
+
+    async fn finish_connect(
+        &mut self,
+        lock: pool::ConnectingLock,
+        key: pool::Key,
+        requires_ech: bool,
+        generation: u64,
+        proxy: Option<&crate::proxy::Intercepted>,
+        allow_early: bool,
+        deadline: Option<tokio::time::Instant>,
+    ) -> Result<PoolClient, BoxError> {
         let started = std::time::Instant::now();
-        let generation = self
-            .health
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .generation;
         let direct = proxy.is_none();
         let destination = pool::domain_as_uri(key.clone());
         let established = match self

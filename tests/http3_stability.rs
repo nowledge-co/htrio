@@ -230,3 +230,298 @@ async fn concurrent_h3_requests_survive_network_changed_and_goaway_storm() {
 
     server_task.abort();
 }
+
+/// When Request B is waiting behind Request A on a non-persistent Alt-Svc alternative
+/// (no `persist=1`) and `network_changed()` fires, Request B must NOT retry connecting
+/// to the evicted Alt-Svc alternative on the new network; it must fall back cleanly to TCP.
+#[tokio::test]
+async fn waiter_invalidated_by_network_change_cannot_use_evicted_non_persistent_alt_svc() {
+    use http::HeaderValue;
+    use http_body_util::Full;
+    use hyper::service::service_fn;
+    use hyper_util::rt::{TokioExecutor, TokioIo};
+    use hyper_util::server::conn::auto;
+    use tokio::net::TcpListener;
+    use tokio_rustls::TlsAcceptor;
+
+    let (cert, key) = make_cert();
+    let h3_endpoint = make_h3_endpoint(cert.clone(), key.clone_key());
+    let h3_port = h3_endpoint.local_addr().unwrap().port();
+
+    let h3_accepts = Arc::new(AtomicUsize::new(0));
+    let (first_seen_tx, first_seen_rx) = tokio::sync::oneshot::channel::<()>();
+    let first_seen_tx = Arc::new(std::sync::Mutex::new(Some(first_seen_tx)));
+    let h3_accepts_srv = Arc::clone(&h3_accepts);
+
+    let h3_task = tokio::spawn(async move {
+        while let Some(incoming) = h3_endpoint.accept().await {
+            let idx = h3_accepts_srv.fetch_add(1, Ordering::SeqCst);
+            let first_seen_tx = Arc::clone(&first_seen_tx);
+            tokio::spawn(async move {
+                if idx == 0 {
+                    // Stall Request A's handshake so Request B waits on ConnectingWaiter.
+                    if let Some(tx) = first_seen_tx.lock().unwrap().take() {
+                        let _ = tx.send(());
+                    }
+                    std::future::pending::<()>().await;
+                }
+                // Any second QUIC attempt would immediately succeed if B wrongly retried the
+                // evicted non-persistent alternative!
+                let Ok(conn) = incoming.await else { return };
+                let Ok(mut h3_conn) =
+                    h3::server::Connection::<_, Bytes>::new(h3_quinn::Connection::new(conn)).await
+                else {
+                    return;
+                };
+                while let Ok(Some(resolver)) = h3_conn.accept().await {
+                    tokio::spawn(async move {
+                        let Ok((_, mut stream)) = resolver.resolve_request().await else {
+                            return;
+                        };
+                        let _ = stream
+                            .send_response(
+                                Response::builder().status(StatusCode::OK).body(()).unwrap(),
+                            )
+                            .await;
+                        let _ = stream.send_data(Bytes::from_static(b"stale-h3")).await;
+                        let _ = stream.finish().await;
+                    });
+                }
+            });
+        }
+    });
+
+    // TCP server advertises a non-persistent Alt-Svc only on the first request.
+    let mut tcp_tls = rustls::ServerConfig::builder_with_provider(Arc::new(
+        rustls::crypto::aws_lc_rs::default_provider(),
+    ))
+    .with_safe_default_protocol_versions()
+    .unwrap()
+    .with_no_client_auth()
+    .with_single_cert(vec![cert.clone()], key)
+    .unwrap();
+    tcp_tls.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
+    let acceptor = TlsAcceptor::from(Arc::new(tcp_tls));
+    let tcp_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let tcp_addr = tcp_listener.local_addr().unwrap();
+    let tcp_req_count = Arc::new(AtomicUsize::new(0));
+    let alt_header = format!("h3=\":{h3_port}\"; ma=3600");
+    let tcp_task = tokio::spawn(async move {
+        while let Ok((stream, _)) = tcp_listener.accept().await {
+            let acceptor = acceptor.clone();
+            let alt = alt_header.clone();
+            let count = Arc::clone(&tcp_req_count);
+            tokio::spawn(async move {
+                let Ok(tls) = acceptor.accept(stream).await else {
+                    return;
+                };
+                let service = service_fn(move |_req| {
+                    let alt = alt.clone();
+                    let n = count.fetch_add(1, Ordering::SeqCst);
+                    async move {
+                        let mut resp = Response::new(Full::new(Bytes::from_static(b"tcp")));
+                        if n == 0 {
+                            resp.headers_mut()
+                                .insert("alt-svc", HeaderValue::from_str(&alt).unwrap());
+                        }
+                        Ok::<_, std::convert::Infallible>(resp)
+                    }
+                });
+                let _ = auto::Builder::new(TokioExecutor::new())
+                    .serve_connection(TokioIo::new(tls), service)
+                    .await;
+            });
+        }
+    });
+
+    let client = htrio::Client::builder()
+        .no_proxy()
+        .http3_connect_timeout(Duration::from_secs(5))
+        .tls_certs_only([htrio::Certificate::from_der(cert.as_ref()).unwrap()])
+        .resolve("origin.test", tcp_addr)
+        .build()
+        .unwrap();
+    let url = format!("https://origin.test:{}/check", tcp_addr.port());
+
+    // Request 0 (TCP): caches non-persistent Alt-Svc entry.
+    let r0 = client.get(&url).send().await.unwrap();
+    assert_ne!(r0.version(), htrio::Version::HTTP_3);
+    let _ = r0.bytes().await.unwrap();
+
+    // Request A acquires ConnectingLock on h3_port and stalls on server handshake.
+    let req_a = tokio::spawn({
+        let c = client.clone();
+        let u = url.clone();
+        async move { c.get(&u).send().await }
+    });
+    tokio::time::timeout(Duration::from_secs(2), first_seen_rx)
+        .await
+        .expect("Request A must reach H3 server")
+        .unwrap();
+
+    // Request B starts while Request A holds ConnectingLock, subscribing as ConnectingWaiter
+    // before the 250 ms TCP race timer fires.
+    let req_b = tokio::spawn({
+        let c = client.clone();
+        let u = url.clone();
+        async move { c.get(&u).send().await }
+    });
+    tokio::time::sleep(Duration::from_millis(30)).await;
+
+    // Network changes: evicts the non-persistent Alt-Svc entry and invalidates Request B's waiter.
+    client.network_changed();
+
+    let resp_b = tokio::time::timeout(Duration::from_secs(2), req_b)
+        .await
+        .expect("Request B should complete cleanly via TCP fallback")
+        .expect("Request B task must not panic")
+        .expect("Request B should succeed over TCP");
+    assert_ne!(
+        resp_b.version(),
+        htrio::Version::HTTP_3,
+        "Request B must not connect using the evicted non-persistent Alt-Svc route"
+    );
+    assert_eq!(resp_b.text().await.unwrap(), "tcp");
+    assert_eq!(
+        h3_accepts.load(Ordering::SeqCst),
+        1,
+        "no second QUIC attempt should be made to the evicted non-persistent alternative"
+    );
+
+    req_a.abort();
+    h3_task.abort();
+    tcp_task.abort();
+}
+
+/// When Request B is waiting behind Request A on a clear (non-ECH) explicit HTTP/3 route and
+/// `network_changed()` fires while discovery on the new network now requires ECH, Request B
+/// must re-consult discovery on the new network and enforce the new ECH requirement instead of
+/// retrying the old plaintext-SNI route.
+#[tokio::test]
+async fn waiter_invalidated_by_network_change_reconsults_ech_discovery() {
+    use std::sync::atomic::AtomicBool;
+
+    struct SwitchingEchResolver {
+        address: std::net::SocketAddr,
+        require_ech: Arc<AtomicBool>,
+    }
+
+    impl htrio::dns::Resolve for SwitchingEchResolver {
+        fn resolve(&self, _name: htrio::dns::Name) -> htrio::dns::Resolving {
+            let addrs: htrio::dns::Addrs = Box::new([self.address].into_iter());
+            Box::pin(std::future::ready(Ok(addrs)))
+        }
+
+        fn resolve_service(
+            &self,
+            _name: htrio::dns::Name,
+            _port: u16,
+        ) -> htrio::dns::ServiceResolving {
+            let mut ep = htrio::dns::ServiceEndpoint::http3("origin.test", self.address.port());
+            ep.ttl = Duration::from_secs(60);
+            if self.require_ech.load(Ordering::SeqCst) {
+                // Invalid ECH config list: enforces that ECH is required and must never fall
+                // back to a plaintext-SNI connection.
+                ep.ech_config_list = Some(vec![0, 0]);
+            }
+            Box::pin(std::future::ready(Ok(vec![ep])))
+        }
+    }
+
+    let (cert, key) = make_cert();
+    let h3_endpoint = make_h3_endpoint(cert.clone(), key);
+    let h3_addr = h3_endpoint.local_addr().unwrap();
+
+    let clear_accepts = Arc::new(AtomicUsize::new(0));
+    let (first_seen_tx, first_seen_rx) = tokio::sync::oneshot::channel::<()>();
+    let first_seen_tx = Arc::new(std::sync::Mutex::new(Some(first_seen_tx)));
+    let clear_accepts_srv = Arc::clone(&clear_accepts);
+
+    let h3_task = tokio::spawn(async move {
+        while let Some(incoming) = h3_endpoint.accept().await {
+            let idx = clear_accepts_srv.fetch_add(1, Ordering::SeqCst);
+            let first_seen_tx = Arc::clone(&first_seen_tx);
+            tokio::spawn(async move {
+                if idx == 0 {
+                    if let Some(tx) = first_seen_tx.lock().unwrap().take() {
+                        let _ = tx.send(());
+                    }
+                    std::future::pending::<()>().await;
+                }
+                let Ok(conn) = incoming.await else { return };
+                let Ok(mut h3_conn) =
+                    h3::server::Connection::<_, Bytes>::new(h3_quinn::Connection::new(conn)).await
+                else {
+                    return;
+                };
+                while let Ok(Some(resolver)) = h3_conn.accept().await {
+                    tokio::spawn(async move {
+                        let Ok((_, mut stream)) = resolver.resolve_request().await else {
+                            return;
+                        };
+                        let _ = stream
+                            .send_response(
+                                Response::builder().status(StatusCode::OK).body(()).unwrap(),
+                            )
+                            .await;
+                        let _ = stream.finish().await;
+                    });
+                }
+            });
+        }
+    });
+
+    let require_ech = Arc::new(AtomicBool::new(false));
+    let client = htrio::Client::builder()
+        .no_proxy()
+        .http3_prior_knowledge()
+        .tls_certs_only([htrio::Certificate::from_der(cert.as_ref()).unwrap()])
+        .dns_resolver(Arc::new(SwitchingEchResolver {
+            address: h3_addr,
+            require_ech: Arc::clone(&require_ech),
+        }))
+        .build()
+        .unwrap();
+    let url = format!("https://origin.test:{}/ech-check", h3_addr.port());
+
+    // Request A starts on generation 0 (clear SNI allowed) and stalls holding ConnectingLock.
+    let req_a = tokio::spawn({
+        let c = client.clone();
+        let u = url.clone();
+        async move { c.get(&u).send().await }
+    });
+    tokio::time::timeout(Duration::from_secs(2), first_seen_rx)
+        .await
+        .expect("Request A must reach H3 server on generation 0")
+        .unwrap();
+
+    // Request B blocks behind Request A on generation 0.
+    let req_b = tokio::spawn({
+        let c = client.clone();
+        let u = url.clone();
+        async move { c.get(&u).send().await }
+    });
+    tokio::time::sleep(Duration::from_millis(30)).await;
+
+    // Network changes to generation 1 where discovery now mandates ECH.
+    require_ech.store(true, Ordering::SeqCst);
+    client.network_changed();
+
+    // Request B must re-consult discovery on generation 1 and reject plaintext-SNI fallback.
+    let res_b = tokio::time::timeout(Duration::from_secs(2), req_b)
+        .await
+        .expect("Request B must complete promptly after invalidation")
+        .expect("Request B task must not panic");
+    assert!(
+        res_b.is_err(),
+        "Request B must enforce new network's ECH requirement rather than connecting in plaintext SNI: {res_b:?}"
+    );
+    assert_eq!(
+        clear_accepts.load(Ordering::SeqCst),
+        1,
+        "Request B must never initiate a second plaintext-SNI connection to the old clear endpoint"
+    );
+
+    req_a.abort();
+    h3_task.abort();
+}

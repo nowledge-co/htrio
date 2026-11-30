@@ -79,6 +79,7 @@ enum ConnectingOutcome {
     Pending,
     Connected(PoolClient),
     Failed,
+    Invalidated,
 }
 
 /// Outcome observed by a subscriber waiting on an in-progress connection attempt.
@@ -87,8 +88,10 @@ pub enum ConnectingWaitResult {
     Connected(PoolClient),
     /// The lock holder explicitly failed to establish a connection.
     Failed,
-    /// The lock holder was cancelled (dropped) or invalidated before completing.
+    /// The lock holder was cancelled (dropped) before completing on the same network.
     Cancelled,
+    /// The pool was cleared/invalidated by a network change; route selection must be re-evaluated.
+    Invalidated,
 }
 
 /// A waiter that allows subscribers to receive updates when a new connection is
@@ -170,6 +173,7 @@ impl ConnectingWaiter {
                     ConnectingWaitResult::Connected(client.clone())
                 }
                 ConnectingOutcome::Failed => ConnectingWaitResult::Failed,
+                ConnectingOutcome::Invalidated => ConnectingWaitResult::Invalidated,
                 ConnectingOutcome::Pending => ConnectingWaitResult::Cancelled,
             },
             Err(_) => ConnectingWaitResult::Cancelled,
@@ -294,7 +298,9 @@ impl Pool {
         let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         inner.generation = inner.generation.wrapping_add(1);
         inner.idle_conns.clear();
-        inner.connecting.clear();
+        for (_, notifier) in inner.connecting.drain() {
+            let _ = notifier.send(ConnectingOutcome::Invalidated);
+        }
     }
 
     pub fn remove(&self, key: &Key) {
@@ -1088,6 +1094,19 @@ mod tests {
         assert!(matches!(
             waiter.receive().await,
             ConnectingWaitResult::Cancelled
+        ));
+
+        // Clearing the pool on network change reports Invalidated (not Cancelled).
+        let Connecting::Acquired(_lock) = pool.connecting(&key) else {
+            panic!("attempt after cancellation must own the lock");
+        };
+        let Connecting::InProgress(waiter) = pool.connecting(&key) else {
+            panic!("second attempt must wait");
+        };
+        pool.clear();
+        assert!(matches!(
+            waiter.receive().await,
+            ConnectingWaitResult::Invalidated
         ));
     }
 }
