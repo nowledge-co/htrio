@@ -39,6 +39,36 @@ fn make_h3_endpoint(
     quinn::Endpoint::server(quic, "127.0.0.1:0".parse().unwrap()).unwrap()
 }
 
+/// Returns a per-client Trace logger and a oneshot barrier that resolves once a concurrent
+/// request has subscribed to the in-progress `ConnectingWaiter` for `expected_alternative` on
+/// `expected_generation`.
+fn waiter_barrier(
+    expected_alternative: String,
+    expected_generation: u64,
+) -> (
+    Arc<dyn htrio::logging::Logger>,
+    tokio::sync::oneshot::Receiver<()>,
+) {
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    let tx = Arc::new(std::sync::Mutex::new(Some(tx)));
+    let expected_gen = expected_generation.to_string();
+    let logger = htrio::logging::fn_logger(htrio::logging::LogLevel::Trace, move |record| {
+        if record.event() == "h3_connecting_wait"
+            && record
+                .fields()
+                .contains(&("alternative", expected_alternative.as_str()))
+            && record
+                .fields()
+                .contains(&("generation", expected_gen.as_str()))
+        {
+            if let Some(tx) = tx.lock().unwrap().take() {
+                let _ = tx.send(());
+            }
+        }
+    });
+    (logger, rx)
+}
+
 /// When Request A holds the pool's `ConnectingLock` and is cancelled mid-handshake,
 /// concurrent Request B waiting on `ConnectingWaiter` must cleanly take over the lock
 /// and establish the HTTP/3 connection rather than failing spuriously.
@@ -90,8 +120,10 @@ async fn cancelled_connecting_request_does_not_fail_concurrent_waiter() {
         }
     });
 
+    let (logger, waiter_rx) = waiter_barrier(format!("origin.test:{}", addr.port()), 0);
     let client = htrio::Client::builder()
         .no_proxy()
+        .logger(logger)
         .http3_prior_knowledge()
         .tls_certs_only([htrio::Certificate::from_der(cert.as_ref()).unwrap()])
         .resolve("origin.test", addr)
@@ -114,8 +146,11 @@ async fn cancelled_connecting_request_does_not_fail_concurrent_waiter() {
     let url_b = url.clone();
     let req_b = tokio::spawn(async move { client_b.get(&url_b).send().await });
 
-    // Give Request B a brief turn to subscribe to the connecting watch channel.
-    tokio::time::sleep(Duration::from_millis(25)).await;
+    // Confirm Request B has subscribed to Request A's ConnectingWaiter before aborting A.
+    tokio::time::timeout(Duration::from_secs(2), waiter_rx)
+        .await
+        .expect("Request B must subscribe to Request A's ConnectingWaiter")
+        .unwrap();
 
     // Cancel Request A mid-handshake.
     req_a.abort();
@@ -334,8 +369,10 @@ async fn waiter_invalidated_by_network_change_cannot_use_evicted_non_persistent_
         }
     });
 
+    let (logger, waiter_rx) = waiter_barrier(format!("origin.test:{h3_port}"), 0);
     let client = htrio::Client::builder()
         .no_proxy()
+        .logger(logger)
         .http3_connect_timeout(Duration::from_secs(5))
         .tls_certs_only([htrio::Certificate::from_der(cert.as_ref()).unwrap()])
         .resolve("origin.test", tcp_addr)
@@ -366,7 +403,10 @@ async fn waiter_invalidated_by_network_change_cannot_use_evicted_non_persistent_
         let u = url.clone();
         async move { c.get(&u).send().await }
     });
-    tokio::time::sleep(Duration::from_millis(30)).await;
+    tokio::time::timeout(Duration::from_secs(2), waiter_rx)
+        .await
+        .expect("Request B must subscribe to Request A's ConnectingWaiter on generation 0")
+        .unwrap();
 
     // Network changes: evicts the non-persistent Alt-Svc entry and invalidates Request B's waiter.
     client.network_changed();
@@ -472,8 +512,10 @@ async fn waiter_invalidated_by_network_change_reconsults_ech_discovery() {
     });
 
     let require_ech = Arc::new(AtomicBool::new(false));
+    let (logger, waiter_rx) = waiter_barrier(format!("origin.test:{}", h3_addr.port()), 0);
     let client = htrio::Client::builder()
         .no_proxy()
+        .logger(logger)
         .http3_prior_knowledge()
         .tls_certs_only([htrio::Certificate::from_der(cert.as_ref()).unwrap()])
         .dns_resolver(Arc::new(SwitchingEchResolver {
@@ -501,7 +543,10 @@ async fn waiter_invalidated_by_network_change_reconsults_ech_discovery() {
         let u = url.clone();
         async move { c.get(&u).send().await }
     });
-    tokio::time::sleep(Duration::from_millis(30)).await;
+    tokio::time::timeout(Duration::from_secs(2), waiter_rx)
+        .await
+        .expect("Request B must subscribe to Request A's ConnectingWaiter on generation 0")
+        .unwrap();
 
     // Network changes to generation 1 where discovery now mandates ECH.
     require_ech.store(true, Ordering::SeqCst);
@@ -666,8 +711,10 @@ async fn waiter_invalidated_by_network_change_discards_all_stale_non_persistent_
         }
     });
 
+    let (logger, waiter_rx) = waiter_barrier(format!("origin.test:{h3_a_port}"), 0);
     let client = htrio::Client::builder()
         .no_proxy()
+        .logger(logger)
         .http3_connect_timeout(Duration::from_secs(5))
         .tls_certs_only([htrio::Certificate::from_der(cert.as_ref()).unwrap()])
         .resolve("origin.test", tcp_addr)
@@ -697,7 +744,10 @@ async fn waiter_invalidated_by_network_change_discards_all_stale_non_persistent_
         let u = url.clone();
         async move { c.get(&u).send().await }
     });
-    tokio::time::sleep(Duration::from_millis(30)).await;
+    tokio::time::timeout(Duration::from_secs(2), waiter_rx)
+        .await
+        .expect("Request B must subscribe to alternative A's ConnectingWaiter on generation 0")
+        .unwrap();
 
     // Network changes: evicts both A and B and invalidates Request B's entire snapshot.
     client.network_changed();
@@ -907,8 +957,10 @@ async fn waiter_invalidated_by_network_change_recomputes_ech_policy_across_multi
 
     let require_ech = Arc::new(AtomicBool::new(false));
     let service_lookups = Arc::new(AtomicUsize::new(0));
+    let (logger, waiter_rx) = waiter_barrier(format!("origin.test:{h3_a_port}"), 0);
     let client = htrio::Client::builder()
         .no_proxy()
+        .logger(logger)
         .http3_connect_timeout(Duration::from_secs(5))
         .tls_certs_only([htrio::Certificate::from_der(cert.as_ref()).unwrap()])
         .dns_resolver(Arc::new(SwitchingPolicyResolver {
@@ -944,7 +996,10 @@ async fn waiter_invalidated_by_network_change_recomputes_ech_policy_across_multi
         let u = url.clone();
         async move { c.get(&u).send().await }
     });
-    tokio::time::sleep(Duration::from_millis(30)).await;
+    tokio::time::timeout(Duration::from_secs(2), waiter_rx)
+        .await
+        .expect("Request B must subscribe to alternative A's ConnectingWaiter on generation 0")
+        .unwrap();
     let lookups_before_switch = service_lookups.load(Ordering::SeqCst);
 
     // Switch to network 1 where DNS discovery mandates ECH and both A & B are evicted.

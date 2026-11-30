@@ -129,6 +129,10 @@ impl H3Connector {
         self
     }
 
+    pub(super) fn logger(&self) -> &crate::logging::ClientLogger {
+        &self.logger
+    }
+
     fn origin_key(origin: &Uri) -> String {
         format!(
             "{}:{}",

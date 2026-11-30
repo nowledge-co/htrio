@@ -176,7 +176,25 @@ impl H3Client {
                     return Ok(client);
                 }
                 match self.pool.connecting(&key) {
-                    pool::Connecting::InProgress(waiter) => match waiter.receive().await {
+                    pool::Connecting::InProgress(waiter) => {
+                        let logger = self.connector.logger();
+                        if logger.is_enabled(crate::logging::LogLevel::Trace, "htrio::h3::pool") {
+                            let origin_str = crate::logging::sanitize_origin(origin);
+                            let alt_str = key.2.as_str();
+                            let gen_str = generation.to_string();
+                            logger.emit(
+                                crate::logging::LogLevel::Trace,
+                                "htrio::h3::pool",
+                                "h3_connecting_wait",
+                                &[
+                                    ("origin", origin_str.as_str()),
+                                    ("alternative", alt_str),
+                                    ("generation", gen_str.as_str()),
+                                ],
+                                format_args!("waiting on in-progress HTTP/3 connection attempt"),
+                            );
+                        }
+                        match waiter.receive().await {
                         pool::ConnectingWaitResult::Connected(client) => {
                             if self
                                 .health
@@ -225,7 +243,8 @@ impl H3Client {
                             }
                             return Err("failed to establish HTTP/3 connection".into());
                         }
-                    },
+                        }
+                    }
                     pool::Connecting::Acquired(lock) => {
                         if self
                             .health
