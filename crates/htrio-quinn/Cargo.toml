@@ -48,6 +48,7 @@ default = [
     "rustls-ring",
     "bloom",
 ]
+fast-apple-datapath = ["udp/fast-apple-datapath"]
 lock_tracking = []
 log = [
     "tracing/log",

@@ -91,6 +91,8 @@ system-proxy = ["hyper-util/client-proxy-system"]
 
 # HTTP/3 transport and RFC 7838 discovery.
 http3-qlog = ["http3", "quinn/qlog"]
+# Opt-in Apple sendmsg_x/recvmsg_x batched UDP I/O (private Apple API; avoid for App Store builds).
+http3-apple-fast-datapath = ["http3", "quinn/fast-apple-datapath"]
 http3 = ["rustls", "dep:httpdate", "dep:h3", "dep:h3-quinn", "dep:quinn", "tokio/macros"]
 
 
