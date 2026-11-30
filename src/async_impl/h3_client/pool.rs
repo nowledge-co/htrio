@@ -512,18 +512,18 @@ impl PoolClient {
             handle: stream.priority_handle(),
             connection: self.info.connection.clone(),
         };
-        let (mut send, mut recv) = stream.split();
+        let (send, mut recv) = stream.split();
+        let mut empty_finish = None;
         let (mut rx, upload, mut upload_done) = if req_body.is_end_stream() {
+            let send_guard = SendGuard {
+                stream: send,
+                finished: false,
+            };
             if expected_upload.is_some_and(|length| length != 0) {
-                send.stop_stream(h3::error::Code::H3_REQUEST_CANCELLED);
                 return Err("request body shorter than Content-Length".into());
             }
-            if let Err(error) = send.finish().await {
-                if !is_stop_sending(&error) {
-                    return Err(error.into());
-                }
-            }
-            (None, None, true)
+            empty_finish = Some(finish_empty_send(send_guard));
+            (None, None, false)
         } else {
             let upload = SendGuard {
                 stream: send,
@@ -536,19 +536,36 @@ impl PoolClient {
             });
             (Some(rx), Some(UploadTask(task.abort_handle())), false)
         };
+        let mut empty_finish = std::pin::pin!(empty_finish);
         let mut informational = 0;
         let mut response = loop {
-            let next_response = if let Some(send_rx) = rx.as_mut().filter(|_| !upload_done) {
-                tokio::select! {
-                    result = send_rx => {
-                        upload_done = true;
-                        match result {
-                            Ok(Ok(())) => continue,
-                            Ok(Err(error)) => return Err(error),
-                            Err(_) => return Err("HTTP/3 upload task terminated".into()),
+            let next_response = if !upload_done {
+                if let Some(send_rx) = rx.as_mut() {
+                    tokio::select! {
+                        result = send_rx => {
+                            upload_done = true;
+                            match result {
+                                Ok(Ok(())) => continue,
+                                Ok(Err(error)) => return Err(error),
+                                Err(_) => return Err("HTTP/3 upload task terminated".into()),
+                            }
                         }
+                        response = recv.recv_response() => response?,
                     }
-                    response = recv.recv_response() => response?,
+                } else if let Some(finish) = empty_finish.as_mut().as_pin_mut() {
+                    tokio::select! {
+                        biased;
+                        result = finish => {
+                            empty_finish.set(None);
+                            upload_done = true;
+                            result?;
+                            continue;
+                        }
+                        response = recv.recv_response() => response?,
+                    }
+                } else {
+                    upload_done = true;
+                    recv.recv_response().await?
                 }
             } else {
                 recv.recv_response().await?
@@ -643,6 +660,16 @@ impl Drop for SendGuard {
                 .stop_stream(h3::error::Code::H3_REQUEST_CANCELLED);
         }
     }
+}
+
+async fn finish_empty_send(mut send: SendGuard) -> Result<(), BoxError> {
+    if let Err(error) = send.stream.finish().await {
+        if !is_stop_sending(&error) {
+            return Err(error.into());
+        }
+    }
+    send.finished = true;
+    Ok(())
 }
 
 async fn send_body(mut send: SendGuard, body: Body, expected: Option<u64>) -> Result<(), BoxError> {
