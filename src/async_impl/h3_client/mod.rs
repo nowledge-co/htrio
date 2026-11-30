@@ -158,6 +158,18 @@ impl H3Client {
                         {
                             break true;
                         }
+                        let logger = self.connector.logger();
+                        if logger.is_enabled(crate::logging::LogLevel::Trace, "htrio::h3::pool") {
+                            let origin_str = crate::logging::sanitize_origin(origin);
+                            let alt_str = key.2.as_str();
+                            logger.emit(
+                                crate::logging::LogLevel::Trace,
+                                "htrio::h3::pool",
+                                "h3_pool_hit",
+                                &[("origin", origin_str.as_str()), ("alternative", alt_str)],
+                                format_args!("reusing pooled HTTP/3 connection"),
+                            );
+                        }
                         trace!("getting HTTP/3 client from pool with key {key:?}");
                         return Ok(client);
                     }

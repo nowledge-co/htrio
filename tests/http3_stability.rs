@@ -1248,15 +1248,39 @@ async fn reusable_post_body_under_tiny_window_handles_peer_stop_sending_and_erro
 }
 
 /// Verifies that `send_request_or_return` (zero-preclone recovery) returns the intact request
-/// headers and body on a GOAWAY-retired connection so the single bounded reconnect delivers
-/// every custom header and body byte cleanly on the fresh connection.
+/// method, URI/query, custom headers, observable `Priority` extension, and reusable body when
+/// a pooled connection hits `RequestNotSent` during stream opening (post-open GOAWAY check),
+/// and that `Http3Transport::dispatch` recovers with `RecoveryReason::ConnectionRetired`.
 #[tokio::test]
 async fn goaway_recovery_without_precloning_preserves_custom_headers_and_reusable_body() {
     use bytes::Buf as _;
 
     let (cert, key) = make_cert();
-    let endpoint = make_h3_endpoint(cert.clone(), key);
+    let mut tls = rustls::ServerConfig::builder_with_provider(Arc::new(
+        rustls::crypto::aws_lc_rs::default_provider(),
+    ))
+    .with_protocol_versions(&[&rustls::version::TLS13])
+    .unwrap()
+    .with_no_client_auth()
+    .with_single_cert(vec![cert.clone()], key)
+    .unwrap();
+    tls.alpn_protocols = vec![b"h3".to_vec()];
+    let mut quic = quinn::ServerConfig::with_crypto(Arc::new(
+        quinn::crypto::rustls::QuicServerConfig::try_from(tls).unwrap(),
+    ));
+    // Restrict connection 1 to a single concurrent bidi stream so Request 2 selects the
+    // still-valid pooled connection 1, blocks inside `poll_open_bidi`, and then hits the
+    // post-open GOAWAY check when stream 1 finishes after `shutdown(0)`.
+    let mut transport = quinn::TransportConfig::default();
+    transport.max_concurrent_bidi_streams(quinn::VarInt::from_u32(1));
+    quic.transport_config(Arc::new(transport));
+    let endpoint = quinn::Endpoint::server(quic, "127.0.0.1:0".parse().unwrap()).unwrap();
     let addr = endpoint.local_addr().unwrap();
+
+    let (stream1_held_tx, stream1_held_rx) = tokio::sync::oneshot::channel::<()>();
+    let (release_stream1_tx, release_stream1_rx) = tokio::sync::oneshot::channel::<()>();
+    let stream1_held_tx = Arc::new(std::sync::Mutex::new(Some(stream1_held_tx)));
+    let release_stream1_rx = Arc::new(std::sync::Mutex::new(Some(release_stream1_rx)));
 
     let conn_count = Arc::new(AtomicUsize::new(0));
     let server_task = tokio::spawn({
@@ -1264,6 +1288,8 @@ async fn goaway_recovery_without_precloning_preserves_custom_headers_and_reusabl
         async move {
             while let Some(incoming) = endpoint.accept().await {
                 let conn_id = conn_count.fetch_add(1, Ordering::SeqCst) + 1;
+                let stream1_held_tx = Arc::clone(&stream1_held_tx);
+                let release_stream1_rx = Arc::clone(&release_stream1_rx);
                 tokio::spawn(async move {
                     let Ok(conn) = incoming.await else { return };
                     let Ok(mut h3_conn) =
@@ -1273,14 +1299,56 @@ async fn goaway_recovery_without_precloning_preserves_custom_headers_and_reusabl
                         return;
                     };
                     while let Ok(Some(resolver)) = h3_conn.accept().await {
-                        let shutdown_after = conn_id == 1;
+                        if conn_id == 1 {
+                            let Ok((_, mut stream1)) = resolver.resolve_request().await else {
+                                return;
+                            };
+                            if let Some(tx) = stream1_held_tx.lock().unwrap().take() {
+                                let _ = tx.send(());
+                            }
+                            let rx = release_stream1_rx.lock().unwrap().take();
+                            if let Some(rx) = rx {
+                                let _ = rx.await;
+                            }
+                            // Send GOAWAY while Request 2 is blocked in `poll_open_bidi`, then
+                            // drain + finish + drop stream 1 so Quinn opens the stream into the
+                            // post-open GOAWAY check.
+                            let _ = h3_conn.shutdown(0).await;
+                            tokio::time::sleep(Duration::from_millis(15)).await;
+                            while let Ok(Some(_)) = stream1.recv_data().await {}
+                            let _ = stream1
+                                .send_response(
+                                    Response::builder()
+                                        .status(StatusCode::OK)
+                                        .header("x-conn-id", "1")
+                                        .body(())
+                                        .unwrap(),
+                                )
+                                .await;
+                            let _ = stream1.finish().await;
+                            drop(stream1);
+                            continue;
+                        }
                         tokio::spawn(async move {
                             let Ok((req, mut stream)) = resolver.resolve_request().await else {
                                 return;
                             };
+                            let method = req.method().as_str().to_owned();
+                            let path_and_query = req
+                                .uri()
+                                .path_and_query()
+                                .map(|pq| pq.as_str())
+                                .unwrap_or("")
+                                .to_owned();
                             let trace = req
                                 .headers()
                                 .get("x-trace-id")
+                                .and_then(|v| v.to_str().ok())
+                                .unwrap_or("")
+                                .to_owned();
+                            let priority = req
+                                .headers()
+                                .get("priority")
                                 .and_then(|v| v.to_str().ok())
                                 .unwrap_or("")
                                 .to_owned();
@@ -1298,7 +1366,10 @@ async fn goaway_recovery_without_precloning_preserves_custom_headers_and_reusabl
                                     Response::builder()
                                         .status(StatusCode::OK)
                                         .header("x-conn-id", conn_id.to_string())
+                                        .header("x-method-echo", method)
+                                        .header("x-pq-echo", path_and_query)
                                         .header("x-trace-echo", trace)
+                                        .header("x-priority-echo", priority)
                                         .body(())
                                         .unwrap(),
                                 )
@@ -1306,46 +1377,101 @@ async fn goaway_recovery_without_precloning_preserves_custom_headers_and_reusabl
                             let _ = stream.send_data(Bytes::from(body)).await;
                             let _ = stream.finish().await;
                         });
-                        if shutdown_after {
-                            let _ = h3_conn.shutdown(0).await;
-                        }
                     }
                 });
             }
         }
     });
 
+    let (pool_hit_tx, pool_hit_rx) = tokio::sync::oneshot::channel::<()>();
+    let pool_hit_tx = Arc::new(std::sync::Mutex::new(Some(pool_hit_tx)));
+    let logger = htrio::logging::fn_logger(htrio::logging::LogLevel::Trace, move |record| {
+        if record.event() == "h3_pool_hit" {
+            if let Some(tx) = pool_hit_tx.lock().unwrap().take() {
+                let _ = tx.send(());
+            }
+        }
+    });
+
     let client = htrio::Client::builder()
         .no_proxy()
+        .logger(logger)
         .http3_prior_knowledge()
         .tls_certs_only([htrio::Certificate::from_der(cert.as_ref()).unwrap()])
         .resolve("origin.test", addr)
         .build()
         .unwrap();
-    let url = format!("https://origin.test:{}/goaway-post", addr.port());
+    let hold_url = format!("https://origin.test:{}/hold", addr.port());
+    let post_url = format!("https://origin.test:{}/goaway-post?keep=1", addr.port());
 
-    // First request establishes connection #1; server immediately sends GOAWAY(0).
-    let r1 = client.get(&url).send().await.unwrap();
-    assert_eq!(r1.status(), StatusCode::OK);
-    assert_eq!(r1.headers().get("x-conn-id").unwrap(), "1");
-    let _ = r1.bytes().await.unwrap();
-
-    // Give GOAWAY a brief moment to arrive, then send a POST with custom headers & body.
-    tokio::time::sleep(Duration::from_millis(20)).await;
-    let r2 = client
-        .post(&url)
-        .header("x-trace-id", "trace-zero-clone-42")
-        .body("payload-survives-goaway")
-        .send()
+    // Request 1 establishes connection #1 and holds its sole concurrent bidi stream open.
+    let req1 = tokio::spawn({
+        let c = client.clone();
+        async move { c.get(&hold_url).send().await }
+    });
+    tokio::time::timeout(Duration::from_secs(2), stream1_held_rx)
         .await
-        .expect("POST after GOAWAY must recover cleanly");
+        .expect("Request 1 must open and hold stream 1 on connection 1")
+        .unwrap();
+
+    // Request 2 reuses the still-valid connection #1 (`h3_pool_hit`), then blocks inside
+    // `send_request_or_return`'s `poll_open_bidi`.
+    let req2 = tokio::spawn({
+        let c = client.clone();
+        async move {
+            c.post(&post_url)
+                .header("x-trace-id", "trace-zero-clone-42")
+                .priority(htrio::http3::Priority::new(2, true).unwrap())
+                .body("payload-survives-goaway")
+                .send()
+                .await
+        }
+    });
+    tokio::time::timeout(Duration::from_secs(2), pool_hit_rx)
+        .await
+        .expect("Request 2 must select pooled connection 1 before GOAWAY")
+        .unwrap();
+    // Yield so Request 2 advances from `prepare` into `send_request_or_return`'s `poll_open_bidi`.
+    tokio::time::sleep(Duration::from_millis(15)).await;
+
+    // Trigger GOAWAY + finish stream 1 so Request 2 hits `RequestNotSent` on connection 1,
+    // reconstructs `Some(wire)` + reusable body, and retries on connection 2.
+    let _ = release_stream1_tx.send(());
+
+    let r1 = tokio::time::timeout(Duration::from_secs(2), req1)
+        .await
+        .expect("Request 1 must finish")
+        .unwrap()
+        .unwrap();
+    assert_eq!(r1.headers().get("x-conn-id").unwrap(), "1");
+
+    let r2 = tokio::time::timeout(Duration::from_secs(3), req2)
+        .await
+        .expect("Request 2 must recover cleanly after GOAWAY")
+        .unwrap()
+        .expect("POST after GOAWAY must succeed via ConnectionRetired recovery");
     assert_eq!(r2.version(), htrio::Version::HTTP_3);
     assert_eq!(r2.status(), StatusCode::OK);
+    let transport_info = r2
+        .extensions()
+        .get::<htrio::http3::TransportInfo>()
+        .expect("response must include TransportInfo");
+    assert_eq!(
+        transport_info.recovery,
+        Some(htrio::http3::RecoveryReason::ConnectionRetired),
+        "Request 2 must actually hit RequestNotSent on connection 1 and recover via ConnectionRetired"
+    );
     assert_eq!(r2.headers().get("x-conn-id").unwrap(), "2");
+    assert_eq!(r2.headers().get("x-method-echo").unwrap(), "POST");
+    assert_eq!(
+        r2.headers().get("x-pq-echo").unwrap(),
+        "/goaway-post?keep=1"
+    );
     assert_eq!(
         r2.headers().get("x-trace-echo").unwrap(),
         "trace-zero-clone-42"
     );
+    assert_eq!(r2.headers().get("x-priority-echo").unwrap(), "u=2, i");
     assert_eq!(r2.text().await.unwrap(), "payload-survives-goaway");
 
     server_task.abort();
