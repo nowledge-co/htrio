@@ -560,6 +560,9 @@ mod http3 {
                     response.headers(),
                     started.elapsed(),
                 );
+                if let Some(info) = response.extensions().get::<crate::http3::ConnectionInfo>() {
+                    self.cache.observe_connect_time(origin, info.connect_time());
+                }
             }
         }
     }

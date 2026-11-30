@@ -16,8 +16,8 @@ use http::{HeaderMap, StatusCode, Uri};
 const DEFAULT_MAX_AGE: u64 = 86_400;
 const MAX_HEADER_BYTES: usize = 16 * 1024;
 const MAX_ALTERNATIVES: usize = 8;
-const MIN_TCP_RACE_DELAY: Duration = Duration::from_millis(250);
-const MAX_TCP_RACE_DELAY: Duration = Duration::from_millis(500);
+const MIN_TCP_RACE_DELAY: Duration = Duration::from_millis(75);
+const MAX_TCP_RACE_DELAY: Duration = Duration::from_millis(250);
 #[cfg(test)]
 const BROKEN_BACKOFF: Duration = Duration::from_secs(300);
 
@@ -44,7 +44,7 @@ struct State {
 struct Entry {
     alternatives: Vec<Alternative>,
     sequence: u64,
-    observed_delay: Option<Duration>,
+    observed_connect_time: Option<Duration>,
 }
 
 #[derive(Clone, Debug)]
@@ -121,7 +121,7 @@ impl AltSvcCache {
         let mut state = self.inner.lock().unwrap();
         state.generation = state.generation.wrapping_add(1);
         state.origins.retain(|_, entry| {
-            entry.observed_delay = None;
+            entry.observed_connect_time = None;
             entry
                 .alternatives
                 .retain(|alt| alt.persist && alt.expires > now);
@@ -222,7 +222,7 @@ impl AltSvcCache {
                 Entry {
                     alternatives,
                     sequence,
-                    observed_delay: None,
+                    observed_connect_time: None,
                 },
             );
         }
@@ -239,11 +239,11 @@ impl AltSvcCache {
 
     pub(crate) fn candidates_with_race_delay(&self, origin: &Uri) -> (Vec<Alternative>, Duration) {
         let Some(key) = origin_key(origin) else {
-            return (Vec::new(), MIN_TCP_RACE_DELAY);
+            return (Vec::new(), MAX_TCP_RACE_DELAY);
         };
         let mut state = self.inner.lock().unwrap();
         let Some(entry) = state.origins.get_mut(&key) else {
-            return (Vec::new(), MIN_TCP_RACE_DELAY);
+            return (Vec::new(), MAX_TCP_RACE_DELAY);
         };
         // Route selection only needs this origin. Writes and cache observers
         // reclaim expired entries across the full, bounded cache.
@@ -251,12 +251,29 @@ impl AltSvcCache {
         entry.alternatives.retain(|alt| alt.expires > now);
         if entry.alternatives.is_empty() {
             state.origins.remove(&key);
-            return (Vec::new(), MIN_TCP_RACE_DELAY);
+            return (Vec::new(), MAX_TCP_RACE_DELAY);
         }
-        let race_delay = entry.observed_delay.map_or(MIN_TCP_RACE_DELAY, |delay| {
-            (delay / 2).clamp(MIN_TCP_RACE_DELAY, MAX_TCP_RACE_DELAY)
-        });
+        // Only shorten TCP fallback delay below the 250 ms ceiling when we have
+        // observed the origin's pure QUIC handshake time; never exceed 250 ms
+        // and never let slow HTTP application responses inflate fallback delay.
+        let race_delay = entry
+            .observed_connect_time
+            .map_or(MAX_TCP_RACE_DELAY, |connect_time| {
+                connect_time
+                    .saturating_mul(3)
+                    .clamp(MIN_TCP_RACE_DELAY, MAX_TCP_RACE_DELAY)
+            });
         (entry.alternatives.clone(), race_delay)
+    }
+
+    pub(crate) fn observe_connect_time(&self, origin: &Uri, connect_time: Duration) {
+        let Some(key) = origin_key(origin) else {
+            return;
+        };
+        let mut state = self.inner.lock().unwrap();
+        if let Some(entry) = state.origins.get_mut(&key) {
+            entry.observed_connect_time = Some(connect_time);
+        }
     }
 
     #[cfg(test)]
@@ -367,7 +384,9 @@ impl AltSvcCache {
         prune(&mut state, now);
         // A new field replaces the complete set, even if none of its protocols
         // are supported. Re-advertising a broken endpoint must not erase backoff.
+        let mut observed_connect_time = None;
         if let Some(old) = state.origins.remove(&key) {
+            observed_connect_time = old.observed_connect_time;
             for alt in &mut alternatives {
                 if let Some(previous) = old
                     .alternatives
@@ -398,7 +417,7 @@ impl AltSvcCache {
             Entry {
                 alternatives,
                 sequence,
-                observed_delay: Some(response_delay),
+                observed_connect_time,
             },
         );
     }
@@ -826,34 +845,42 @@ mod tests {
             "h3=\":443\"; ma=3600; persist=1".parse().unwrap(),
         );
 
+        // Cold origin uses the conservative 250 ms ceiling.
+        assert_eq!(
+            cache.candidates_with_race_delay(&origin).1,
+            MAX_TCP_RACE_DELAY
+        );
+
+        // Slow HTTP application response time must never push TCP fallback above 250 ms.
+        cache.observe(&origin, StatusCode::OK, &headers, Duration::from_secs(5));
+        assert_eq!(
+            cache.candidates_with_race_delay(&origin).1,
+            MAX_TCP_RACE_DELAY
+        );
+
+        // Fast observed QUIC handshake tightens fallback delay down to 75 ms floor.
+        cache.observe_connect_time(&origin, Duration::from_millis(15));
         assert_eq!(
             cache.candidates_with_race_delay(&origin).1,
             MIN_TCP_RACE_DELAY
         );
 
-        cache.observe(&origin, StatusCode::OK, &headers, Duration::from_millis(50));
+        // A later slow application response preserves the observed handshake delay.
+        cache.observe(&origin, StatusCode::OK, &headers, Duration::from_secs(10));
         assert_eq!(
             cache.candidates_with_race_delay(&origin).1,
             MIN_TCP_RACE_DELAY
         );
 
-        cache.observe(
-            &origin,
-            StatusCode::OK,
-            &headers,
-            Duration::from_millis(700),
-        );
+        // Medium handshake scales linearly (3x) within [75 ms, 250 ms].
+        cache.observe_connect_time(&origin, Duration::from_millis(50));
         assert_eq!(
             cache.candidates_with_race_delay(&origin).1,
-            Duration::from_millis(350)
+            Duration::from_millis(150)
         );
 
-        cache.observe(
-            &origin,
-            StatusCode::OK,
-            &headers,
-            Duration::from_millis(2000),
-        );
+        // High-RTT handshake is strictly capped at 250 ms (never regresses fallback).
+        cache.observe_connect_time(&origin, Duration::from_millis(200));
         assert_eq!(
             cache.candidates_with_race_delay(&origin).1,
             MAX_TCP_RACE_DELAY
@@ -862,7 +889,7 @@ mod tests {
         cache.network_changed();
         assert_eq!(
             cache.candidates_with_race_delay(&origin).1,
-            MIN_TCP_RACE_DELAY
+            MAX_TCP_RACE_DELAY
         );
     }
 }

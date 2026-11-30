@@ -79,6 +79,7 @@ pub(crate) struct H3Connector {
     transport: Arc<TransportConfig>,
     client_config: H3ClientConfig,
     local_addr: Option<IpAddr>,
+    happy_eyeballs_delay: Duration,
     network_epoch: Arc<std::sync::atomic::AtomicU64>,
     routes:
         Arc<Mutex<std::collections::HashMap<super::pool::Key, Arc<super::session::RouteState>>>>,
@@ -114,6 +115,7 @@ impl H3Connector {
             transport,
             client_config,
             local_addr,
+            happy_eyeballs_delay: HAPPY_EYEBALLS_DELAY,
             services: Default::default(),
             routes: Default::default(),
             network_epoch: Default::default(),
@@ -531,67 +533,36 @@ impl H3Connector {
                     .map(Target::Ip)
                     .collect()
             };
-        let mut remaining = targets.into_iter().take(16);
-        let mut attempts = tokio::task::JoinSet::new();
-        let spawn_attempt = |attempts: &mut tokio::task::JoinSet<_>, target: Target| {
-            let connector = self.clone();
-            let proxy = proxy.clone();
-            let quic_config = quic_config.clone();
-            let route = route.clone();
-            let server_name = server_name.to_owned();
-            attempts.spawn(async move {
-                connector
-                    .connect_socks_target(
-                        &proxy,
-                        target,
-                        &server_name,
-                        quic_config,
-                        route,
-                        allow_early,
-                        deadline,
-                    )
-                    .await
-            });
-        };
-        if let Some(first) = remaining.next() {
-            spawn_attempt(&mut attempts, first);
-        }
-        let mut next_timer = (!attempts.is_empty())
-            .then(|| Box::pin(tokio::time::sleep(HAPPY_EYEBALLS_DELAY)));
-        let mut last: BoxError = "HTTP/3 target resolved no addresses".into();
-        while !attempts.is_empty() {
-            let finished = if let Some(timer) = next_timer.as_mut() {
-                tokio::select! {
-                    result = attempts.join_next() => result,
-                    () = timer.as_mut() => {
-                        if let Some(target) = remaining.next() {
-                            spawn_attempt(&mut attempts, target);
-                            next_timer = Some(Box::pin(tokio::time::sleep(HAPPY_EYEBALLS_DELAY)));
-                        } else {
-                            next_timer = None;
-                        }
-                        continue;
-                    }
+        let targets = targets.into_iter().take(16);
+        let connector = self.clone();
+        let proxy = proxy.clone();
+        let server_name = server_name.to_owned();
+        race_candidates(
+            targets,
+            self.happy_eyeballs_delay,
+            "HTTP/3 target resolved no addresses",
+            move |target| {
+                let connector = connector.clone();
+                let proxy = proxy.clone();
+                let quic_config = quic_config.clone();
+                let route = route.clone();
+                let server_name = server_name.clone();
+                async move {
+                    connector
+                        .connect_socks_target(
+                            &proxy,
+                            target,
+                            &server_name,
+                            quic_config,
+                            route,
+                            allow_early,
+                            deadline,
+                        )
+                        .await
                 }
-            } else {
-                attempts.join_next().await
-            };
-            match finished {
-                Some(Ok(Ok(connection))) => return Ok(connection),
-                Some(Ok(Err(error))) => {
-                    last = error;
-                    if let Some(target) = remaining.next() {
-                        spawn_attempt(&mut attempts, target);
-                        next_timer = Some(Box::pin(tokio::time::sleep(HAPPY_EYEBALLS_DELAY)));
-                    } else {
-                        next_timer = None;
-                    }
-                }
-                Some(Err(error)) => last = error.into(),
-                None => break,
-            }
-        }
-        Err(last)
+            },
+        )
+        .await
     }
 
     #[cfg(feature = "socks")]
@@ -650,69 +621,39 @@ impl H3Connector {
         let endpoint = self.endpoint()?;
         let last_peer = *route.last_peer.lock().unwrap();
         let ordered = order_addresses(&addrs, last_peer);
-        let mut remaining = ordered
+        let targets = ordered
             .into_iter()
             .filter(|addr| {
                 self.local_addr
                     .is_none_or(|ip| ip.is_ipv4() == addr.is_ipv4())
             })
             .take(16);
-        let mut attempts = tokio::task::JoinSet::new();
-        let spawn_attempt = |attempts: &mut tokio::task::JoinSet<_>, address: SocketAddr| {
-            let endpoint = endpoint.clone();
-            let config = self.client_config.clone();
-            let quic_config = quic_config.clone();
-            let route = route.clone();
-            let server_name = server_name.to_owned();
-            attempts.spawn(async move {
-                let connecting = endpoint.connect_with(quic_config, address, &server_name)?;
-                let (connection, early) =
-                    super::session::EarlyData::connect(connecting, route, allow_early, deadline)
-                        .await?;
-                Self::build_h3(&endpoint, connection, &config, early).await
-            });
-        };
-        if let Some(first) = remaining.next() {
-            spawn_attempt(&mut attempts, first);
-        }
-        let mut next_timer = (!attempts.is_empty())
-            .then(|| Box::pin(tokio::time::sleep(HAPPY_EYEBALLS_DELAY)));
-        let mut last: BoxError = "no compatible addresses to connect to".into();
-        while !attempts.is_empty() {
-            let finished = if let Some(timer) = next_timer.as_mut() {
-                tokio::select! {
-                    result = attempts.join_next() => result,
-                    () = timer.as_mut() => {
-                        if let Some(address) = remaining.next() {
-                            spawn_attempt(&mut attempts, address);
-                            next_timer = Some(Box::pin(tokio::time::sleep(HAPPY_EYEBALLS_DELAY)));
-                        } else {
-                            next_timer = None;
-                        }
-                        continue;
-                    }
+        let config = self.client_config.clone();
+        let server_name = server_name.to_owned();
+        race_candidates(
+            targets,
+            self.happy_eyeballs_delay,
+            "no compatible addresses to connect to",
+            move |address| {
+                let endpoint = endpoint.clone();
+                let config = config.clone();
+                let quic_config = quic_config.clone();
+                let route = route.clone();
+                let server_name = server_name.clone();
+                async move {
+                    let connecting = endpoint.connect_with(quic_config, address, &server_name)?;
+                    let (connection, early) = super::session::EarlyData::connect(
+                        connecting,
+                        route,
+                        allow_early,
+                        deadline,
+                    )
+                    .await?;
+                    Self::build_h3(&endpoint, connection, &config, early).await
                 }
-            } else {
-                attempts.join_next().await
-            };
-            match finished {
-                Some(Ok(Ok(connection))) => return Ok(connection),
-                Some(Ok(Err(error))) => {
-                    last = error;
-                    // Fail fast: launch the next candidate immediately on error instead of
-                    // waiting out the full Happy Eyeballs stagger delay.
-                    if let Some(address) = remaining.next() {
-                        spawn_attempt(&mut attempts, address);
-                        next_timer = Some(Box::pin(tokio::time::sleep(HAPPY_EYEBALLS_DELAY)));
-                    } else {
-                        next_timer = None;
-                    }
-                }
-                Some(Err(error)) => last = error.into(),
-                None => break,
-            }
-        }
-        Err(last)
+            },
+        )
+        .await
     }
 
     async fn build_h3(
@@ -775,6 +716,83 @@ fn order_addresses(addrs: &[SocketAddr], last_peer: Option<SocketAddr>) -> Vec<S
         }
     }
     ordered
+}
+
+/// Fail-fast Happy Eyeballs candidate scheduler shared by direct and SOCKS5 HTTP/3 connects.
+///
+/// Starts the first candidate immediately, arms a stagger timer while more candidates remain,
+/// and immediately starts the next candidate on any attempt failure without waiting for the
+/// stagger timer to elapse.
+async fn race_candidates<T, R, Fut, F>(
+    targets: impl IntoIterator<Item = T>,
+    stagger: Duration,
+    empty_error: &'static str,
+    start: F,
+) -> Result<R, BoxError>
+where
+    R: Send + 'static,
+    Fut: std::future::Future<Output = Result<R, BoxError>> + Send + 'static,
+    F: FnMut(T) -> Fut,
+{
+    race_candidates_with_timer(targets, empty_error, start, || {
+        Box::pin(tokio::time::sleep(stagger))
+    })
+    .await
+}
+
+async fn race_candidates_with_timer<T, R, Fut, F, TimerFut, TimerFn>(
+    targets: impl IntoIterator<Item = T>,
+    empty_error: &'static str,
+    mut start: F,
+    mut next_stagger: TimerFn,
+) -> Result<R, BoxError>
+where
+    R: Send + 'static,
+    Fut: std::future::Future<Output = Result<R, BoxError>> + Send + 'static,
+    F: FnMut(T) -> Fut,
+    TimerFut: std::future::Future<Output = ()> + Unpin,
+    TimerFn: FnMut() -> TimerFut,
+{
+    let mut remaining = targets.into_iter().peekable();
+    let mut attempts = tokio::task::JoinSet::new();
+    if let Some(first) = remaining.next() {
+        attempts.spawn(start(first));
+    }
+    let mut next_timer = remaining.peek().is_some().then(&mut next_stagger);
+    let mut last: BoxError = empty_error.into();
+    while !attempts.is_empty() {
+        let finished = if let Some(timer) = next_timer.as_mut() {
+            tokio::select! {
+                result = attempts.join_next() => result,
+                () = timer => {
+                    if let Some(target) = remaining.next() {
+                        attempts.spawn(start(target));
+                        next_timer = remaining.peek().is_some().then(&mut next_stagger);
+                    } else {
+                        next_timer = None;
+                    }
+                    continue;
+                }
+            }
+        } else {
+            attempts.join_next().await
+        };
+        match finished {
+            Some(Ok(Ok(value))) => return Ok(value),
+            Some(Ok(Err(error))) => {
+                last = error;
+                if let Some(target) = remaining.next() {
+                    attempts.spawn(start(target));
+                    next_timer = remaining.peek().is_some().then(&mut next_stagger);
+                } else {
+                    next_timer = None;
+                }
+            }
+            Some(Err(error)) => last = error.into(),
+            None => break,
+        }
+    }
+    Err(last)
 }
 
 #[cfg(test)]
@@ -855,5 +873,357 @@ mod tests {
         assert!(!hello
             .windows(b"private-origin.test".len())
             .any(|bytes| bytes == b"private-origin.test"));
+    }
+
+    #[tokio::test]
+    async fn race_candidates_starts_next_before_stagger_timer_fires() {
+        let (fail_tx, fail_rx) = tokio::sync::oneshot::channel::<()>();
+        let (second_started_tx, mut second_started_rx) = tokio::sync::oneshot::channel::<()>();
+        let fail_rx = Arc::new(Mutex::new(Some(fail_rx)));
+        let second_started_tx = Arc::new(Mutex::new(Some(second_started_tx)));
+        // A stagger timer that is NEVER resolved proves the second attempt cannot have
+        // waited on the stagger timer.
+        let race = tokio::spawn(race_candidates_with_timer(
+            [0usize, 1usize],
+            "empty",
+            move |idx| {
+                let fail_rx = fail_rx.clone();
+                let second_started_tx = second_started_tx.clone();
+                async move {
+                    if idx == 0 {
+                        let rx = fail_rx.lock().unwrap().take().unwrap();
+                        let _ = rx.await;
+                        Err::<usize, BoxError>("refused".into())
+                    } else {
+                        let tx = second_started_tx.lock().unwrap().take().unwrap();
+                        let _ = tx.send(());
+                        Ok(1)
+                    }
+                }
+            },
+            || Box::pin(std::future::pending::<()>()),
+        ));
+
+        tokio::task::yield_now().await;
+        assert!(
+            second_started_rx.try_recv().is_err(),
+            "second candidate must not start before first candidate fails"
+        );
+
+        fail_tx.send(()).unwrap();
+        tokio::time::timeout(Duration::from_secs(2), &mut second_started_rx)
+            .await
+            .expect("second candidate must start immediately without stagger timer firing")
+            .unwrap();
+        assert_eq!(race.await.unwrap().unwrap(), 1);
+    }
+
+    #[tokio::test]
+    async fn race_candidates_staggers_when_first_candidate_is_silent() {
+        let (stagger_tx, stagger_rx) = tokio::sync::oneshot::channel::<()>();
+        let stagger_rx = Arc::new(Mutex::new(Some(stagger_rx)));
+        let (second_started_tx, mut second_started_rx) = tokio::sync::oneshot::channel::<()>();
+        let second_started_tx = Arc::new(Mutex::new(Some(second_started_tx)));
+
+        let race = tokio::spawn(race_candidates_with_timer(
+            [0usize, 1usize],
+            "empty",
+            move |idx| {
+                let second_started_tx = second_started_tx.clone();
+                async move {
+                    if idx == 0 {
+                        std::future::pending::<Result<usize, BoxError>>().await
+                    } else {
+                        let tx = second_started_tx.lock().unwrap().take().unwrap();
+                        let _ = tx.send(());
+                        Ok(1)
+                    }
+                }
+            },
+            move || {
+                let rx = stagger_rx.lock().unwrap().take();
+                Box::pin(async move {
+                    if let Some(rx) = rx {
+                        let _ = rx.await;
+                    } else {
+                        std::future::pending::<()>().await;
+                    }
+                })
+            },
+        ));
+
+        tokio::task::yield_now().await;
+        assert!(
+            second_started_rx.try_recv().is_err(),
+            "second candidate must wait while first candidate is silent and stagger has not fired"
+        );
+
+        stagger_tx.send(()).unwrap();
+        tokio::time::timeout(Duration::from_secs(2), &mut second_started_rx)
+            .await
+            .expect("second candidate must start once stagger timer fires")
+            .unwrap();
+        assert_eq!(race.await.unwrap().unwrap(), 1);
+    }
+
+    fn make_test_quic_server(
+        host: &str,
+        refuse: bool,
+    ) -> (
+        SocketAddr,
+        rustls::pki_types::CertificateDer<'static>,
+        Arc<std::sync::atomic::AtomicUsize>,
+        tokio::task::JoinHandle<()>,
+    ) {
+        let identity = rcgen::generate_simple_self_signed(vec![host.to_string()]).unwrap();
+        let cert = identity.cert.der().clone();
+        let key = rustls::pki_types::PrivateKeyDer::from(
+            rustls::pki_types::PrivatePkcs8KeyDer::from(identity.signing_key.serialize_der()),
+        );
+        let mut tls = rustls::ServerConfig::builder_with_provider(Arc::new(
+            rustls::crypto::aws_lc_rs::default_provider(),
+        ))
+        .with_protocol_versions(&[&rustls::version::TLS13])
+        .unwrap()
+        .with_no_client_auth()
+        .with_single_cert(vec![cert.clone()], key)
+        .unwrap();
+        tls.alpn_protocols = vec![b"h3".to_vec()];
+        let quic = quinn::ServerConfig::with_crypto(Arc::new(
+            quinn::crypto::rustls::QuicServerConfig::try_from(tls).unwrap(),
+        ));
+        let endpoint = quinn::Endpoint::server(quic, "127.0.0.1:0".parse().unwrap()).unwrap();
+        let addr = endpoint.local_addr().unwrap();
+        let hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let hits_clone = hits.clone();
+        let task = tokio::spawn(async move {
+            while let Some(incoming) = endpoint.accept().await {
+                hits_clone.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                if refuse {
+                    incoming.refuse();
+                } else {
+                    tokio::spawn(async move {
+                        if let Ok(conn) = incoming.await {
+                            let _ = conn.closed().await;
+                        }
+                    });
+                }
+            }
+        });
+        (addr, cert, hits, task)
+    }
+
+    fn make_test_connector(
+        addrs: Vec<SocketAddr>,
+        cert: rustls::pki_types::CertificateDer<'static>,
+        stagger: Duration,
+    ) -> H3Connector {
+        struct StaticResolver(Vec<SocketAddr>);
+        impl crate::dns::Resolve for StaticResolver {
+            fn resolve(&self, _name: crate::dns::Name) -> crate::dns::Resolving {
+                let addrs = self.0.clone();
+                Box::pin(async move {
+                    Ok(Box::new(addrs.into_iter()) as Box<dyn Iterator<Item = SocketAddr> + Send>)
+                })
+            }
+        }
+        let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
+        let mut roots = rustls::RootCertStore::empty();
+        roots.add(cert).unwrap();
+        let verifier = rustls::client::WebPkiServerVerifier::builder_with_provider(
+            Arc::new(roots),
+            provider.clone(),
+        )
+        .build()
+        .unwrap();
+        let mut tls = rustls::ClientConfig::builder_with_provider(provider)
+            .with_protocol_versions(&[&rustls::version::TLS13])
+            .unwrap()
+            .dangerous()
+            .with_custom_certificate_verifier(verifier.clone())
+            .with_no_client_auth();
+        tls.alpn_protocols = vec![b"h3".to_vec()];
+        let mut connector = H3Connector::new(
+            DynResolver::new(Arc::new(StaticResolver(addrs))),
+            tls,
+            None,
+            TransportConfig::default(),
+            H3ClientConfig {
+                verifier: Some(verifier),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        connector.happy_eyeballs_delay = stagger;
+        connector
+    }
+
+    #[tokio::test]
+    async fn direct_happy_eyeballs_fails_fast_before_long_stagger_timer() {
+        let (bad_addr, _, bad_hits, bad_task) = make_test_quic_server("origin.test", true);
+        let (good_addr, good_cert, good_hits, good_task) =
+            make_test_quic_server("origin.test", false);
+        // 30-second stagger ensures this test can ONLY pass via fail-fast on refusal.
+        let mut connector = make_test_connector(
+            vec![bad_addr, good_addr],
+            good_cert,
+            Duration::from_secs(30),
+        );
+        // Omit explicit port so StaticResolver's distinct candidate ports are preserved.
+        let origin: Uri = "https://origin.test/".parse().unwrap();
+        let route = super::super::Route {
+            authority: origin.authority().unwrap().clone(),
+            requires_ech: false,
+        };
+        let established = tokio::time::timeout(
+            Duration::from_secs(2),
+            connector.connect(origin, route, None, false, None),
+        )
+        .await
+        .expect("direct connect must advance immediately after refusal, not wait 30s stagger")
+        .expect("second candidate should connect");
+        assert_eq!(established.connection.remote_address().port(), good_addr.port());
+        assert_eq!(
+            bad_hits.load(std::sync::atomic::Ordering::SeqCst),
+            1,
+            "first candidate must have been attempted and refused"
+        );
+        assert_eq!(
+            good_hits.load(std::sync::atomic::Ordering::SeqCst),
+            1,
+            "second candidate must have accepted the connection"
+        );
+        bad_task.abort();
+        good_task.abort();
+    }
+
+    #[cfg(feature = "socks")]
+    #[tokio::test]
+    async fn socks_happy_eyeballs_fails_fast_before_long_stagger_timer() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::{TcpListener, UdpSocket};
+
+        let (bad_addr, _, bad_hits, bad_task) = make_test_quic_server("origin.test", true);
+        let (good_addr, good_cert, good_hits, good_task) =
+            make_test_quic_server("origin.test", false);
+
+        // Minimal SOCKS5 UDP ASSOCIATE relay for the test.
+        let tcp = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let proxy_addr = tcp.local_addr().unwrap();
+        let proxy_task = tokio::spawn(async move {
+            loop {
+                let Ok((mut stream, _)) = tcp.accept().await else {
+                    break;
+                };
+                tokio::spawn(async move {
+                    let mut greeting = [0u8; 2];
+                    if stream.read_exact(&mut greeting).await.is_err() {
+                        return;
+                    }
+                    let mut methods = vec![0u8; greeting[1] as usize];
+                    if stream.read_exact(&mut methods).await.is_err() {
+                        return;
+                    }
+                    if stream.write_all(&[5, 0]).await.is_err() {
+                        return;
+                    }
+                    let mut req = [0u8; 4];
+                    if stream.read_exact(&mut req).await.is_err() {
+                        return;
+                    }
+                    match req[3] {
+                        1 => {
+                            let mut buf = [0u8; 6];
+                            let _ = stream.read_exact(&mut buf).await;
+                        }
+                        4 => {
+                            let mut buf = [0u8; 18];
+                            let _ = stream.read_exact(&mut buf).await;
+                        }
+                        _ => return,
+                    }
+                    let relay = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+                    let relay_addr = relay.local_addr().unwrap();
+                    let IpAddr::V4(ip) = relay_addr.ip() else {
+                        return;
+                    };
+                    let mut reply = vec![5, 0, 0, 1];
+                    reply.extend_from_slice(&ip.octets());
+                    reply.extend_from_slice(&relay_addr.port().to_be_bytes());
+                    if stream.write_all(&reply).await.is_err() {
+                        return;
+                    }
+                    let udp_task = tokio::spawn(async move {
+                        let mut client_peer = None;
+                        let mut buf = [0u8; 65535];
+                        while let Ok((len, from)) = relay.recv_from(&mut buf).await {
+                            if client_peer.is_none() || client_peer == Some(from) {
+                                client_peer = Some(from);
+                                if len < 10 || buf[3] != 1 {
+                                    continue;
+                                }
+                                let dst = SocketAddr::from((
+                                    [buf[4], buf[5], buf[6], buf[7]],
+                                    u16::from_be_bytes([buf[8], buf[9]]),
+                                ));
+                                let _ = relay.send_to(&buf[10..len], dst).await;
+                            } else if let Some(client) = client_peer {
+                                if let SocketAddr::V4(src) = from {
+                                    let mut packet = Vec::with_capacity(10 + len);
+                                    packet.extend_from_slice(&[0, 0, 0, 1]);
+                                    packet.extend_from_slice(&src.ip().octets());
+                                    packet.extend_from_slice(&src.port().to_be_bytes());
+                                    packet.extend_from_slice(&buf[..len]);
+                                    let _ = relay.send_to(&packet, client).await;
+                                }
+                            }
+                        }
+                    });
+                    let mut hold = [0u8; 1];
+                    let _ = stream.read(&mut hold).await;
+                    udp_task.abort();
+                });
+            }
+        });
+
+        // 30-second stagger ensures the SOCKS path can ONLY pass via fail-fast on refusal.
+        let mut connector = make_test_connector(
+            vec![bad_addr, good_addr],
+            good_cert,
+            Duration::from_secs(30),
+        );
+        // Omit explicit port so StaticResolver's distinct candidate ports are preserved.
+        let origin: Uri = "https://origin.test/".parse().unwrap();
+        let route = super::super::Route {
+            authority: origin.authority().unwrap().clone(),
+            requires_ech: false,
+        };
+        let proxy = crate::Proxy::all(format!("socks5://{proxy_addr}")).unwrap();
+        let intercepted = proxy
+            .into_matcher()
+            .intercept(&origin)
+            .expect("socks5 proxy intercepts");
+
+        let established = tokio::time::timeout(
+            Duration::from_secs(2),
+            connector.connect(origin, route, Some(&intercepted), false, None),
+        )
+        .await
+        .expect("SOCKS connect must advance immediately after refusal, not wait 30s stagger")
+        .expect("second candidate should connect through SOCKS");
+        assert_eq!(established.connection.remote_address().port(), good_addr.port());
+        assert_eq!(
+            bad_hits.load(std::sync::atomic::Ordering::SeqCst),
+            1,
+            "first candidate must have been attempted and refused through SOCKS"
+        );
+        assert_eq!(
+            good_hits.load(std::sync::atomic::Ordering::SeqCst),
+            1,
+            "second candidate must have accepted the connection through SOCKS"
+        );
+        proxy_task.abort();
+        bad_task.abort();
+        good_task.abort();
     }
 }
