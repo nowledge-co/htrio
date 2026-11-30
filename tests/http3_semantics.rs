@@ -641,6 +641,56 @@ async fn resolved_addresses_race_past_a_silent_first_candidate() {
 }
 
 #[tokio::test]
+async fn happy_eyeballs_fails_fast_past_refused_first_candidate() {
+    let bad_identity = rcgen::generate_simple_self_signed(vec!["origin.test".to_string()]).unwrap();
+    let bad_cert = bad_identity.cert.der().clone();
+    let bad_key = rustls::pki_types::PrivateKeyDer::from(
+        rustls::pki_types::PrivatePkcs8KeyDer::from(bad_identity.signing_key.serialize_der()),
+    );
+    let mut bad_tls = rustls::ServerConfig::builder_with_provider(Arc::new(
+        rustls::crypto::aws_lc_rs::default_provider(),
+    ))
+    .with_protocol_versions(&[&rustls::version::TLS13])
+    .unwrap()
+    .with_no_client_auth()
+    .with_single_cert(vec![bad_cert], bad_key)
+    .unwrap();
+    bad_tls.alpn_protocols = vec![b"h3".to_vec()];
+    let bad_quic = quinn::ServerConfig::with_crypto(Arc::new(
+        quinn::crypto::rustls::QuicServerConfig::try_from(bad_tls).unwrap(),
+    ));
+    let bad_endpoint = quinn::Endpoint::server(bad_quic, "127.0.0.1:0".parse().unwrap()).unwrap();
+    let bad_addr = bad_endpoint.local_addr().unwrap();
+    let bad_task = tokio::spawn(async move {
+        while let Some(incoming) = bad_endpoint.accept().await {
+            incoming.refuse();
+        }
+    });
+
+    let server = Server::new(|_, mut stream| async move {
+        stream.send_response(Response::new(())).await.unwrap();
+        stream.finish().await.unwrap();
+    })
+    .await;
+    let client = server
+        .client_builder()
+        .resolve_to_addrs("origin.test", &[bad_addr, server.address])
+        .build()
+        .unwrap();
+    let started = std::time::Instant::now();
+    let response = client.get("https://origin.test/").send().await.unwrap();
+    let elapsed = started.elapsed();
+    assert_eq!(response.remote_addr(), Some(server.address));
+    // Must advance immediately after refusal rather than sleeping the old 250 ms stagger.
+    assert!(
+        elapsed < Duration::from_millis(200),
+        "expected fail-fast Happy Eyeballs rotation, took {elapsed:?}"
+    );
+    response.bytes().await.unwrap();
+    bad_task.abort();
+}
+
+#[tokio::test]
 async fn priority_headers_and_live_updates_keep_the_response_stream_usable() {
     let server = Server::new(|request, mut stream| async move {
         assert_eq!(request.headers()["priority"], "u=1, i");

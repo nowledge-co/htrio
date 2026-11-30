@@ -26,7 +26,7 @@ pub(super) struct H3Connection {
     pub(super) ech: bool,
 }
 
-const HAPPY_EYEBALLS_DELAY: Duration = Duration::from_millis(250);
+const HAPPY_EYEBALLS_DELAY: Duration = Duration::from_millis(75);
 
 #[derive(Default)]
 struct DirectEndpoint {
@@ -531,15 +531,15 @@ impl H3Connector {
                     .map(Target::Ip)
                     .collect()
             };
+        let mut remaining = targets.into_iter().take(16);
         let mut attempts = tokio::task::JoinSet::new();
-        for (index, target) in targets.into_iter().take(16).enumerate() {
+        let spawn_attempt = |attempts: &mut tokio::task::JoinSet<_>, target: Target| {
             let connector = self.clone();
             let proxy = proxy.clone();
             let quic_config = quic_config.clone();
             let route = route.clone();
             let server_name = server_name.to_owned();
             attempts.spawn(async move {
-                tokio::time::sleep(HAPPY_EYEBALLS_DELAY * index as u32).await;
                 connector
                     .connect_socks_target(
                         &proxy,
@@ -552,13 +552,43 @@ impl H3Connector {
                     )
                     .await
             });
+        };
+        if let Some(first) = remaining.next() {
+            spawn_attempt(&mut attempts, first);
         }
+        let mut next_timer = (!attempts.is_empty())
+            .then(|| Box::pin(tokio::time::sleep(HAPPY_EYEBALLS_DELAY)));
         let mut last: BoxError = "HTTP/3 target resolved no addresses".into();
-        while let Some(result) = attempts.join_next().await {
-            match result {
-                Ok(Ok(connection)) => return Ok(connection),
-                Ok(Err(error)) => last = error,
-                Err(error) => last = error.into(),
+        while !attempts.is_empty() {
+            let finished = if let Some(timer) = next_timer.as_mut() {
+                tokio::select! {
+                    result = attempts.join_next() => result,
+                    () = timer.as_mut() => {
+                        if let Some(target) = remaining.next() {
+                            spawn_attempt(&mut attempts, target);
+                            next_timer = Some(Box::pin(tokio::time::sleep(HAPPY_EYEBALLS_DELAY)));
+                        } else {
+                            next_timer = None;
+                        }
+                        continue;
+                    }
+                }
+            } else {
+                attempts.join_next().await
+            };
+            match finished {
+                Some(Ok(Ok(connection))) => return Ok(connection),
+                Some(Ok(Err(error))) => {
+                    last = error;
+                    if let Some(target) = remaining.next() {
+                        spawn_attempt(&mut attempts, target);
+                        next_timer = Some(Box::pin(tokio::time::sleep(HAPPY_EYEBALLS_DELAY)));
+                    } else {
+                        next_timer = None;
+                    }
+                }
+                Some(Err(error)) => last = error.into(),
+                None => break,
             }
         }
         Err(last)
@@ -618,52 +648,68 @@ impl H3Connector {
         deadline: Option<tokio::time::Instant>,
     ) -> Result<H3Connection, BoxError> {
         let endpoint = self.endpoint()?;
-        let mut ipv6 = addrs.iter().copied().filter(|addr| addr.is_ipv6());
-        let mut ipv4 = addrs.iter().copied().filter(|addr| addr.is_ipv4());
-        let prefer_v6 = addrs.first().is_some_and(SocketAddr::is_ipv6);
-        let mut ordered = Vec::new();
-        loop {
-            let (first, second) = if prefer_v6 {
-                (ipv6.next(), ipv4.next())
-            } else {
-                (ipv4.next(), ipv6.next())
-            };
-            if first.is_none() && second.is_none() {
-                break;
-            }
-            ordered.extend(first);
-            ordered.extend(second);
-        }
-        let mut attempts = tokio::task::JoinSet::new();
-        for (index, address) in ordered
+        let last_peer = *route.last_peer.lock().unwrap();
+        let ordered = order_addresses(&addrs, last_peer);
+        let mut remaining = ordered
             .into_iter()
             .filter(|addr| {
                 self.local_addr
                     .is_none_or(|ip| ip.is_ipv4() == addr.is_ipv4())
             })
-            .take(16)
-            .enumerate()
-        {
+            .take(16);
+        let mut attempts = tokio::task::JoinSet::new();
+        let spawn_attempt = |attempts: &mut tokio::task::JoinSet<_>, address: SocketAddr| {
             let endpoint = endpoint.clone();
             let config = self.client_config.clone();
             let quic_config = quic_config.clone();
             let route = route.clone();
             let server_name = server_name.to_owned();
             attempts.spawn(async move {
-                tokio::time::sleep(HAPPY_EYEBALLS_DELAY * index as u32).await;
                 let connecting = endpoint.connect_with(quic_config, address, &server_name)?;
                 let (connection, early) =
                     super::session::EarlyData::connect(connecting, route, allow_early, deadline)
                         .await?;
                 Self::build_h3(&endpoint, connection, &config, early).await
             });
+        };
+        if let Some(first) = remaining.next() {
+            spawn_attempt(&mut attempts, first);
         }
+        let mut next_timer = (!attempts.is_empty())
+            .then(|| Box::pin(tokio::time::sleep(HAPPY_EYEBALLS_DELAY)));
         let mut last: BoxError = "no compatible addresses to connect to".into();
-        while let Some(result) = attempts.join_next().await {
-            match result {
-                Ok(Ok(connection)) => return Ok(connection),
-                Ok(Err(error)) => last = error,
-                Err(error) => last = error.into(),
+        while !attempts.is_empty() {
+            let finished = if let Some(timer) = next_timer.as_mut() {
+                tokio::select! {
+                    result = attempts.join_next() => result,
+                    () = timer.as_mut() => {
+                        if let Some(address) = remaining.next() {
+                            spawn_attempt(&mut attempts, address);
+                            next_timer = Some(Box::pin(tokio::time::sleep(HAPPY_EYEBALLS_DELAY)));
+                        } else {
+                            next_timer = None;
+                        }
+                        continue;
+                    }
+                }
+            } else {
+                attempts.join_next().await
+            };
+            match finished {
+                Some(Ok(Ok(connection))) => return Ok(connection),
+                Some(Ok(Err(error))) => {
+                    last = error;
+                    // Fail fast: launch the next candidate immediately on error instead of
+                    // waiting out the full Happy Eyeballs stagger delay.
+                    if let Some(address) = remaining.next() {
+                        spawn_attempt(&mut attempts, address);
+                        next_timer = Some(Box::pin(tokio::time::sleep(HAPPY_EYEBALLS_DELAY)));
+                    } else {
+                        next_timer = None;
+                    }
+                }
+                Some(Err(error)) => last = error.into(),
+                None => break,
             }
         }
         Err(last)
@@ -705,9 +751,52 @@ impl H3Connector {
     }
 }
 
+fn order_addresses(addrs: &[SocketAddr], last_peer: Option<SocketAddr>) -> Vec<SocketAddr> {
+    let mut ipv6 = addrs.iter().copied().filter(|addr| addr.is_ipv6());
+    let mut ipv4 = addrs.iter().copied().filter(|addr| addr.is_ipv4());
+    let prefer_v6 = addrs.first().is_some_and(SocketAddr::is_ipv6);
+    let mut ordered = Vec::with_capacity(addrs.len());
+    loop {
+        let (first, second) = if prefer_v6 {
+            (ipv6.next(), ipv4.next())
+        } else {
+            (ipv4.next(), ipv6.next())
+        };
+        if first.is_none() && second.is_none() {
+            break;
+        }
+        ordered.extend(first);
+        ordered.extend(second);
+    }
+    if let Some(last) = last_peer {
+        if let Some(pos) = ordered.iter().position(|addr| *addr == last) {
+            let preferred = ordered.remove(pos);
+            ordered.insert(0, preferred);
+        }
+    }
+    ordered
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn order_addresses_promotes_last_peer_and_interleaves_families() {
+        let v6_a: SocketAddr = "[::1]:443".parse().unwrap();
+        let v6_b: SocketAddr = "[::2]:443".parse().unwrap();
+        let v4_a: SocketAddr = "127.0.0.1:443".parse().unwrap();
+        let v4_b: SocketAddr = "127.0.0.2:443".parse().unwrap();
+
+        assert_eq!(
+            order_addresses(&[v6_a, v6_b, v4_a, v4_b], None),
+            vec![v6_a, v4_a, v6_b, v4_b]
+        );
+        assert_eq!(
+            order_addresses(&[v6_a, v6_b, v4_a, v4_b], Some(v4_b)),
+            vec![v4_b, v6_a, v4_a, v6_b]
+        );
+    }
     #[test]
     fn discovered_ech_encrypts_the_origin_name_in_the_quic_client_hello() {
         let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());

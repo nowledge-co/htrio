@@ -16,6 +16,8 @@ use http::{HeaderMap, StatusCode, Uri};
 const DEFAULT_MAX_AGE: u64 = 86_400;
 const MAX_HEADER_BYTES: usize = 16 * 1024;
 const MAX_ALTERNATIVES: usize = 8;
+const MIN_TCP_RACE_DELAY: Duration = Duration::from_millis(250);
+const MAX_TCP_RACE_DELAY: Duration = Duration::from_millis(500);
 #[cfg(test)]
 const BROKEN_BACKOFF: Duration = Duration::from_secs(300);
 
@@ -42,6 +44,7 @@ struct State {
 struct Entry {
     alternatives: Vec<Alternative>,
     sequence: u64,
+    observed_delay: Option<Duration>,
 }
 
 #[derive(Clone, Debug)]
@@ -118,6 +121,7 @@ impl AltSvcCache {
         let mut state = self.inner.lock().unwrap();
         state.generation = state.generation.wrapping_add(1);
         state.origins.retain(|_, entry| {
+            entry.observed_delay = None;
             entry
                 .alternatives
                 .retain(|alt| alt.persist && alt.expires > now);
@@ -218,6 +222,7 @@ impl AltSvcCache {
                 Entry {
                     alternatives,
                     sequence,
+                    observed_delay: None,
                 },
             );
         }
@@ -227,13 +232,18 @@ impl AltSvcCache {
         self.inner.lock().unwrap().generation
     }
 
+    #[cfg(test)]
     pub(crate) fn candidates(&self, origin: &Uri) -> Vec<Alternative> {
+        self.candidates_with_race_delay(origin).0
+    }
+
+    pub(crate) fn candidates_with_race_delay(&self, origin: &Uri) -> (Vec<Alternative>, Duration) {
         let Some(key) = origin_key(origin) else {
-            return Vec::new();
+            return (Vec::new(), MIN_TCP_RACE_DELAY);
         };
         let mut state = self.inner.lock().unwrap();
         let Some(entry) = state.origins.get_mut(&key) else {
-            return Vec::new();
+            return (Vec::new(), MIN_TCP_RACE_DELAY);
         };
         // Route selection only needs this origin. Writes and cache observers
         // reclaim expired entries across the full, bounded cache.
@@ -241,9 +251,12 @@ impl AltSvcCache {
         entry.alternatives.retain(|alt| alt.expires > now);
         if entry.alternatives.is_empty() {
             state.origins.remove(&key);
-            return Vec::new();
+            return (Vec::new(), MIN_TCP_RACE_DELAY);
         }
-        entry.alternatives.clone()
+        let race_delay = entry.observed_delay.map_or(MIN_TCP_RACE_DELAY, |delay| {
+            (delay / 2).clamp(MIN_TCP_RACE_DELAY, MAX_TCP_RACE_DELAY)
+        });
+        (entry.alternatives.clone(), race_delay)
     }
 
     #[cfg(test)]
@@ -385,6 +398,7 @@ impl AltSvcCache {
             Entry {
                 alternatives,
                 sequence,
+                observed_delay: Some(response_delay),
             },
         );
     }
@@ -800,5 +814,55 @@ mod tests {
             persist: false,
         }));
         assert_eq!(bounded.len(), 1);
+    }
+
+    #[test]
+    fn adaptive_tcp_race_delay_is_bounded_and_resets_on_network_change() {
+        let cache = AltSvcCache::new();
+        let origin: Uri = "https://example.test/".parse().unwrap();
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            "alt-svc",
+            "h3=\":443\"; ma=3600; persist=1".parse().unwrap(),
+        );
+
+        assert_eq!(
+            cache.candidates_with_race_delay(&origin).1,
+            MIN_TCP_RACE_DELAY
+        );
+
+        cache.observe(&origin, StatusCode::OK, &headers, Duration::from_millis(50));
+        assert_eq!(
+            cache.candidates_with_race_delay(&origin).1,
+            MIN_TCP_RACE_DELAY
+        );
+
+        cache.observe(
+            &origin,
+            StatusCode::OK,
+            &headers,
+            Duration::from_millis(700),
+        );
+        assert_eq!(
+            cache.candidates_with_race_delay(&origin).1,
+            Duration::from_millis(350)
+        );
+
+        cache.observe(
+            &origin,
+            StatusCode::OK,
+            &headers,
+            Duration::from_millis(2000),
+        );
+        assert_eq!(
+            cache.candidates_with_race_delay(&origin).1,
+            MAX_TCP_RACE_DELAY
+        );
+
+        cache.network_changed();
+        assert_eq!(
+            cache.candidates_with_race_delay(&origin).1,
+            MIN_TCP_RACE_DELAY
+        );
     }
 }

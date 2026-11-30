@@ -91,10 +91,9 @@ mod http3 {
             &self,
             origin: &Uri,
             proxy: Option<&crate::proxy::Intercepted>,
-        ) -> crate::Result<(Vec<crate::alt_svc::Alternative>, bool)> {
-            let mut alternatives = self
-                .cache
-                .candidates(origin)
+        ) -> crate::Result<(Vec<crate::alt_svc::Alternative>, bool, Duration)> {
+            let (cached, race_delay) = self.cache.candidates_with_race_delay(origin);
+            let mut alternatives = cached
                 .into_iter()
                 .filter(|alternative| {
                     !self
@@ -126,7 +125,7 @@ mod http3 {
             if requires_ech && alternatives.is_empty() {
                 return Err(error::request("all ECH service routes are unavailable"));
             }
-            Ok((alternatives, requires_ech))
+            Ok((alternatives, requires_ech, race_delay))
         }
 
         pub(crate) async fn preconnect(&mut self, origin: Uri) -> crate::Result<()> {
@@ -150,7 +149,8 @@ mod http3 {
                         && matches!(proxy.uri().scheme_str(), Some("socks5" | "socks5h"))
                 })
             {
-                let (alternatives, requires_ech) = self.candidates(&origin, proxy.as_ref()).await?;
+                let (alternatives, requires_ech, _) =
+                    self.candidates(&origin, proxy.as_ref()).await?;
                 let mut failed = Vec::new();
                 match self
                     .prepare_candidates(&origin, alternatives, proxy.as_ref(), &mut failed, false)
@@ -231,7 +231,8 @@ mod http3 {
                 && request.version() == Version::HTTP_11
                 && !forced
             {
-                let (alternatives, requires_ech) = self.candidates(&origin, proxy.as_ref()).await?;
+                let (alternatives, requires_ech, race_delay) =
+                    self.candidates(&origin, proxy.as_ref()).await?;
                 if !alternatives.is_empty() {
                     let mut failed = Vec::new();
                     let tcp_prepare = self.tcp_preconnect.clone();
@@ -248,7 +249,7 @@ mod http3 {
                             allow_early,
                         );
                         let tcp_connect = async {
-                            tokio::time::sleep(Duration::from_millis(250)).await;
+                            tokio::time::sleep(race_delay).await;
                             tcp_prepare.connect(origin.clone()).await
                         };
                         tokio::pin!(h3, tcp_connect);
