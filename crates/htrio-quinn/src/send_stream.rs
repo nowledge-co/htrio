@@ -287,6 +287,19 @@ impl SendStream {
     ) -> Poll<Result<usize, WriteError>> {
         pin!(self.get_mut().write(buf)).as_mut().poll(cx)
     }
+
+    /// Attempt to write a slice of [`Bytes`] chunks into the stream without copying their payloads.
+    ///
+    /// On success, mutates `bufs` as described in [`write_chunks`](Self::write_chunks) and returns
+    /// `Poll::Ready(Ok(written))`. If the stream is blocked by flow control, returns `Poll::Pending`
+    /// and registers `cx.waker()` for wakeup.
+    pub fn poll_write_chunks(
+        &mut self,
+        cx: &mut Context,
+        bufs: &mut [Bytes],
+    ) -> Poll<Result<Written, WriteError>> {
+        self.execute_poll(cx, |s| s.write_chunks(bufs))
+    }
 }
 
 /// Check if a send stream is stopped.

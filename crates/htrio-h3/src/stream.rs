@@ -247,6 +247,33 @@ where
             payload.advance(cnt);
         }
     }
+
+    fn copy_to_bytes(&mut self, len: usize) -> Bytes {
+        assert!(
+            len <= self.remaining(),
+            "cannot copy_to_bytes past end of WriteBuf"
+        );
+        let remaining_header = self.len - self.pos;
+        if remaining_header == 0 {
+            if let Some(payload) = self.frame.as_mut().and_then(|f| f.payload_mut()) {
+                return payload.copy_to_bytes(len);
+            }
+            return Bytes::new();
+        }
+        if len <= remaining_header {
+            let out = Bytes::copy_from_slice(&self.buf[self.pos..self.pos + len]);
+            self.pos += len;
+            return out;
+        }
+        let mut out = bytes::BytesMut::with_capacity(len);
+        out.extend_from_slice(&self.buf[self.pos..self.len]);
+        self.pos = self.len;
+        let rest = len - remaining_header;
+        if let Some(payload) = self.frame.as_mut().and_then(|f| f.payload_mut()) {
+            out.put(payload.take(rest));
+        }
+        out.freeze()
+    }
 }
 
 pub(super) enum AcceptedRecvStream<S, B>
@@ -784,5 +811,45 @@ mod tests {
 
         wbuf.advance(4);
         assert_eq!(wbuf.chunk(), b"ey");
+    }
+
+    #[test]
+    fn write_buf_copy_to_bytes_preserves_payload_zero_copy() {
+        let payload = Bytes::from(vec![b'a'; 64]);
+        let payload_ptr = payload.as_ptr();
+        let mut wbuf = WriteBuf::<Bytes>::from(Frame::Data(payload));
+
+        // Frame::Data header is type (0x00) + length (64 = 0x4040 in QUIC varint => 2 bytes) = 3 bytes
+        let header_len = wbuf.chunk().len();
+        assert_eq!(header_len, 3);
+        let header = wbuf.copy_to_bytes(header_len);
+        assert_eq!(header.as_ref(), b"\x00\x40\x40");
+
+        // Now header is exhausted: copy_to_bytes must slice the original Bytes without copying.
+        let part1 = wbuf.copy_to_bytes(16);
+        assert_eq!(part1.len(), 16);
+        assert!(std::ptr::eq(part1.as_ptr(), payload_ptr));
+
+        let part2 = wbuf.copy_to_bytes(48);
+        assert_eq!(part2.len(), 48);
+        assert!(std::ptr::eq(part2.as_ptr(), payload_ptr.wrapping_add(16)));
+        assert_eq!(wbuf.remaining(), 0);
+    }
+
+    #[test]
+    fn write_buf_copy_to_bytes_handles_split_and_cross_boundary() {
+        let payload = Bytes::from(b"hello world".to_vec());
+        let payload_ptr = payload.as_ptr();
+        let mut wbuf = WriteBuf::<Bytes>::from((StreamType::ENCODER, Frame::Data(payload)));
+
+        // Header: 0x02 (ENCODER) + 0x00 (DATA) + 0x0b (len 11) = 3 bytes
+        assert_eq!(wbuf.copy_to_bytes(1).as_ref(), b"\x02");
+        // Cross header + first 5 bytes of payload ("hello")
+        assert_eq!(wbuf.copy_to_bytes(7).as_ref(), b"\x00\x0bhello");
+        // Remaining 6 bytes (" world") should still be zero-copy from payload
+        let tail = wbuf.copy_to_bytes(6);
+        assert_eq!(tail.as_ref(), b" world");
+        assert!(std::ptr::eq(tail.as_ptr(), payload_ptr.wrapping_add(5)));
+        assert_eq!(wbuf.remaining(), 0);
     }
 }
