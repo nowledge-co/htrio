@@ -550,3 +550,182 @@ async fn http3_request_stream_error() {
         .expect("upload failure must remain visible in the source chain");
     assert!(err.is_body());
 }
+
+#[cfg(feature = "http3")]
+fn make_tiny_window_h3_server(stream_window: u32) -> (quinn::Endpoint, std::net::SocketAddr) {
+    use quinn::crypto::rustls::QuicServerConfig;
+    use std::sync::Arc;
+
+    let cert = std::fs::read("tests/support/server.cert").unwrap().into();
+    let key = std::fs::read("tests/support/server.key")
+        .unwrap()
+        .try_into()
+        .unwrap();
+    let mut tls_config = rustls::ServerConfig::builder_with_provider(Arc::new(
+        rustls::crypto::aws_lc_rs::default_provider(),
+    ))
+    .with_safe_default_protocol_versions()
+    .unwrap()
+    .with_no_client_auth()
+    .with_single_cert(vec![cert], key)
+    .unwrap();
+    tls_config.alpn_protocols = vec![b"h3".into()];
+
+    let mut transport = quinn::TransportConfig::default();
+    transport.stream_receive_window(quinn::VarInt::from_u32(stream_window));
+
+    let mut server_config =
+        quinn::ServerConfig::with_crypto(Arc::new(QuicServerConfig::try_from(tls_config).unwrap()));
+    server_config.transport_config(Arc::new(transport));
+
+    let endpoint = quinn::Endpoint::server(server_config, "127.0.0.1:0".parse().unwrap()).unwrap();
+    let addr = endpoint.local_addr().unwrap();
+    (endpoint, addr)
+}
+
+#[cfg(feature = "http3")]
+#[tokio::test]
+async fn http3_empty_body_receives_early_response_when_grease_finish_is_flow_controlled() {
+    // Give just enough stream window for the request HEADERS frame (~56 bytes)
+    // while leaving fewer than 8 bytes for the default GREASE frame sent by `finish()`.
+    let (endpoint, addr) = make_tiny_window_h3_server(64);
+    let server_task = tokio::spawn(async move {
+        let incoming = endpoint.accept().await.expect("incoming quic conn");
+        let conn = incoming.await.expect("quic handshake");
+
+        // Send minimal HTTP/3 server control stream (type 0x00, empty SETTINGS frame 0x04 0x00).
+        let mut ctrl = conn.open_uni().await.expect("open control stream");
+        ctrl.write_all(&[0x00, 0x04, 0x00])
+            .await
+            .expect("write server settings");
+
+        // Accept the request stream without reading from `recv` (so Quinn never grants
+        // additional MAX_STREAM_DATA credit) and without sending STOP_SENDING.
+        let (mut send, _recv) = conn.accept_bi().await.expect("accept request stream");
+
+        // Wait deterministically until the client's GREASE frame in `finish()` blocks on flow control.
+        tokio::time::timeout(std::time::Duration::from_secs(2), async {
+            while conn.stats().frame_rx.stream_data_blocked == 0 {
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("client finish() should block on GREASE frame with zero remaining credit");
+
+        // Send an early final 200 OK response + body without granting upload credit.
+        // HEADERS frame (0x01, len 3): QPACK prefix (0x00, 0x00), static :status=200 (0xd9).
+        // DATA frame (0x00, len 8): "early ok".
+        send.write_all(&[0x01, 0x03, 0x00, 0x00, 0xd9])
+            .await
+            .expect("write response headers");
+        send.write_all(b"\x00\x08early ok")
+            .await
+            .expect("write response data");
+        send.finish().expect("finish response stream");
+
+        // Keep control stream and connection alive briefly until client finishes reading.
+        let _ = tokio::time::timeout(std::time::Duration::from_secs(2), conn.closed()).await;
+        drop(ctrl);
+    });
+
+    let url = format!("https://{addr}/");
+    let client = htrio::Client::builder()
+        .http3_prior_knowledge()
+        .http3_send_grease(true)
+        .danger_accept_invalid_certs(true)
+        .build()
+        .expect("client builder");
+
+    // Pad headers so the HEADERS frame fits within 64 bytes while leaving < 8 bytes for GREASE.
+    let res = tokio::time::timeout(
+        std::time::Duration::from_secs(2),
+        client
+            .get(&url)
+            .version(http::Version::HTTP_3)
+            .header("x-pad", "a".repeat(26))
+            .send(),
+    )
+    .await
+    .expect("empty-body request must not deadlock waiting on GREASE finish")
+    .expect("early response should succeed");
+
+    assert_eq!(res.version(), http::Version::HTTP_3);
+    assert_eq!(res.status(), htrio::StatusCode::OK);
+    let body = tokio::time::timeout(std::time::Duration::from_secs(2), res.text())
+        .await
+        .expect("reading early response body should not stall")
+        .expect("response body");
+    assert_eq!(body, "early ok");
+
+    drop(client);
+    let _ = server_task.await;
+}
+
+#[cfg(feature = "http3")]
+#[tokio::test]
+async fn http3_empty_body_cancellation_while_grease_finish_is_blocked_resets_stream() {
+    let (endpoint, addr) = make_tiny_window_h3_server(64);
+    let (blocked_tx, blocked_rx) = tokio::sync::oneshot::channel();
+
+    let server_task = tokio::spawn(async move {
+        let incoming = endpoint.accept().await.expect("incoming quic conn");
+        let conn = incoming.await.expect("quic handshake");
+
+        let mut ctrl = conn.open_uni().await.expect("open control stream");
+        ctrl.write_all(&[0x00, 0x04, 0x00])
+            .await
+            .expect("write server settings");
+
+        let (_send, mut recv) = conn.accept_bi().await.expect("accept request stream");
+
+        tokio::time::timeout(std::time::Duration::from_secs(2), async {
+            while conn.stats().frame_rx.stream_data_blocked == 0 {
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("client finish() should block on GREASE frame");
+
+        let _ = blocked_tx.send(());
+
+        // Once the client drops its request future, SendGuard must reset the stream with
+        // H3_REQUEST_CANCELLED (0x10c).
+        let err = tokio::time::timeout(std::time::Duration::from_secs(2), recv.read_to_end(1024))
+            .await
+            .expect("stream reset should arrive promptly")
+            .expect_err("cancelled unfinished request stream should be reset");
+        assert_eq!(
+            err,
+            quinn::ReadToEndError::Read(quinn::ReadError::Reset(
+                h3::error::Code::H3_REQUEST_CANCELLED
+                    .value()
+                    .try_into()
+                    .unwrap()
+            ))
+        );
+        drop(ctrl);
+    });
+
+    let url = format!("https://{addr}/");
+    let client = htrio::Client::builder()
+        .http3_prior_knowledge()
+        .http3_send_grease(true)
+        .danger_accept_invalid_certs(true)
+        .build()
+        .expect("client builder");
+
+    let req_fut = client
+        .get(&url)
+        .version(http::Version::HTTP_3)
+        .header("x-pad", "a".repeat(26))
+        .send();
+
+    tokio::select! {
+        res = req_fut => panic!("request unexpectedly completed before cancellation: {res:?}"),
+        _ = blocked_rx => {
+            // Dropping `req_fut` here cancels the request while `finish()` is still pending.
+        }
+    }
+
+    server_task.await.expect("server verified stream reset");
+}
