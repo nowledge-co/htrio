@@ -7271,4 +7271,117 @@ mod test {
             bbr.max_bw
         );
     }
+
+    #[test]
+    #[ignore = "microbenchmark; run in release mode with -- --ignored --nocapture --test-threads=1"]
+    fn ack_hot_path_benchmark() {
+        const MSS: u16 = 1200;
+        const INFLIGHT_PACKETS: u64 = 2048;
+        const ACK_BATCH: u64 = 16;
+        const FRAMES: u64 = 20_000;
+        const SAMPLES: usize = 9;
+
+        let run_case = |loss_every_frames: u64| -> Vec<f64> {
+            let mut results = Vec::with_capacity(SAMPLES);
+            for _ in 0..SAMPLES {
+                let mut config = Bbr3Config::default();
+                config.probe_rng_seed([7; 16]);
+                let mut bbr = Bbr3::new(Arc::new(config), MSS);
+                let rtt = RttEstimator::new(Duration::from_millis(20));
+                let mut now = Instant::now();
+                let mut next_send_pn = 0u64;
+                let mut next_ack_pn = 0u64;
+
+                for _ in 0..INFLIGHT_PACKETS {
+                    Controller::on_packet_sent(&mut bbr, now, MSS, next_send_pn, SpaceId::Data);
+                    next_send_pn += 1;
+                }
+
+                let start = std::time::Instant::now();
+                let mut acked_count = 0u64;
+                for frame in 0..FRAMES {
+                    now += Duration::from_micros(200);
+                    let sent = now - Duration::from_millis(20);
+                    if loss_every_frames > 0 && frame % loss_every_frames == 0 {
+                        let lost_pn = next_ack_pn;
+                        next_ack_pn += 1;
+                        let mut largest = None;
+                        for _ in 0..(ACK_BATCH - 1) {
+                            let pn = next_ack_pn;
+                            next_ack_pn += 1;
+                            Controller::on_packet_acked(
+                                &mut bbr,
+                                now,
+                                sent,
+                                MSS,
+                                pn,
+                                SpaceId::Data,
+                                false,
+                                &rtt,
+                            );
+                            largest = Some(pn);
+                            acked_count += 1;
+                        }
+                        Controller::on_end_acks(
+                            &mut bbr,
+                            now,
+                            (INFLIGHT_PACKETS - ACK_BATCH) * u64::from(MSS),
+                            false,
+                            largest,
+                        );
+                        Controller::on_packet_lost(&mut bbr, now, MSS, lost_pn, SpaceId::Data);
+                    } else {
+                        let mut largest = None;
+                        for _ in 0..ACK_BATCH {
+                            let pn = next_ack_pn;
+                            next_ack_pn += 1;
+                            Controller::on_packet_acked(
+                                &mut bbr,
+                                now,
+                                sent,
+                                MSS,
+                                pn,
+                                SpaceId::Data,
+                                false,
+                                &rtt,
+                            );
+                            largest = Some(pn);
+                            acked_count += 1;
+                        }
+                        Controller::on_end_acks(
+                            &mut bbr,
+                            now,
+                            (INFLIGHT_PACKETS - ACK_BATCH) * u64::from(MSS),
+                            false,
+                            largest,
+                        );
+                    }
+                    for _ in 0..ACK_BATCH {
+                        Controller::on_packet_sent(&mut bbr, now, MSS, next_send_pn, SpaceId::Data);
+                        next_send_pn += 1;
+                    }
+                }
+                let elapsed_ns = start.elapsed().as_nanos() as f64;
+                std::hint::black_box(bbr.window());
+                results.push(elapsed_ns / acked_count as f64);
+            }
+            results.sort_by(|a, b| a.total_cmp(b));
+            results
+        };
+
+        let in_order = run_case(0);
+        let with_loss = run_case(10);
+        println!(
+            "in_order (inflight={INFLIGHT_PACKETS}, batch={ACK_BATCH}): median={:.2} ns/ack min={:.2} max={:.2}",
+            in_order[SAMPLES / 2],
+            in_order[0],
+            in_order[SAMPLES - 1],
+        );
+        println!(
+            "with_10pct_frame_loss (inflight={INFLIGHT_PACKETS}, batch={ACK_BATCH}): median={:.2} ns/ack min={:.2} max={:.2}",
+            with_loss[SAMPLES / 2],
+            with_loss[0],
+            with_loss[SAMPLES - 1],
+        );
+    }
 }
