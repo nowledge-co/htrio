@@ -1,5 +1,67 @@
 # Changelog
 
+## 0.6.0 - 2026-12-01
+
+### Features
+
+- Enable BBRv3 congestion control by default for HTTP/3 QUIC connections while
+  retaining `CongestionControl::{Cubic, Bbr1, Bbr3}` overrides via
+  `ClientBuilder::http3_congestion_control`. ([#33])
+- Add injectable per-client structured logging via `htrio::logging`
+  (`LogLevel`, `LogRecord`, `Logger`, `fn_logger`, `from_log`) and
+  `ClientBuilder::{logger, log_fn}` on both async and blocking clients, keeping
+  healthy requests silent at `INFO`/`WARN`, redacting secrets and arbitrary
+  error strings into bounded static reason labels, and exposing opt-in
+  `http3-log` / `http3-tracing` features. ([#43])
+- Expose the opt-in `http3-apple-fast-datapath` feature (backed by
+  `htrio-quinn`'s `apple-fast-datapath`) for high-throughput UDP datapaths on
+  Apple platforms. ([#40])
+
+### Fixes
+
+- Harden HTTP/3 stability under contention and network transitions: recover
+  gracefully from poisoned internal mutexes, distinguish `ConnectingWaiter`
+  cancellation from connection failure and network-generation invalidation,
+  bind candidate snapshots and ECH policy to their selection generation so
+  network changes discard and recompute stale alternatives, and proactively
+  prune idle/closed pool entries. ([#42])
+- Fix `Security/audit` workflow permissions on pushes and stabilize `alt_svc`
+  rotation timing tests. ([#32])
+
+### Performance
+
+- Implement fail-fast Happy Eyeballs candidate racing and adaptive TCP race
+  delay bounded per network generation. ([#37])
+- Avoid spawning upload tasks for empty HTTP/3 request bodies and streamline
+  pool lookup. ([#38])
+- Add a zero-copy `Bytes` send path across `htrio-quinn`, `htrio-h3`, and
+  `htrio-h3-quinn` via `poll_write_chunks`. ([#39])
+- Optimize BBRv3 ACK processing with O(1) in-order lookup and immediate queue
+  prefix pruning. ([#41])
+- Streamline the HTTP/3 request hot path: inline small reusable POST/PUT bodies
+  (`<= 64 KiB`) with flow-control fallback, eliminate per-request header/URI
+  pre-cloning via `SendRequest::send_request_or_return`, move
+  `AltSvcCache::generation()` to a lock-free `AtomicU64`, and cache pre-parsed
+  HTTPS service discovery alternatives with zero-allocation lookups. ([#44])
+
+### Qualification and maintenance
+
+- Add `tests/http3_stability.rs`, `tests/logging.rs`, and
+  `benches/h3_request_hot_path.rs` covering waiter cancellation/invalidation,
+  multi-alternative ECH recomputation, resolver-error redaction, tiny-window
+  full-duplex POST fallback, and pre/post-open GOAWAY recovery. ([#42], [#43],
+  [#44])
+- Update the Docker BBR network lab Rust toolchain version. ([#36])
+
+### Dependencies
+
+- Require `htrio-quinn >= 0.11.18` (which requires
+  `htrio-quinn-proto >= 0.11.25`), `htrio-h3 = 0.0.10`, and
+  `htrio-h3-quinn = 0.0.12`; `htrio-h3-datagram` bumps to `0.0.4` so registry
+  consumers share the same HTTP/3 protocol types.
+- `htrio-quinn-udp` (`0.5.16`) and the minimum supported Rust version (1.89)
+  remain unchanged.
+
 ## 0.5.1 - 2026-11-29
 
 ### Fixes
@@ -175,6 +237,17 @@
 [#28]: https://github.com/nowledge-co/htrio/pull/28
 [#29]: https://github.com/nowledge-co/htrio/pull/29
 [#30]: https://github.com/nowledge-co/htrio/pull/30
+[#32]: https://github.com/nowledge-co/htrio/pull/32
+[#33]: https://github.com/nowledge-co/htrio/pull/33
+[#36]: https://github.com/nowledge-co/htrio/pull/36
+[#37]: https://github.com/nowledge-co/htrio/pull/37
+[#38]: https://github.com/nowledge-co/htrio/pull/38
+[#39]: https://github.com/nowledge-co/htrio/pull/39
+[#40]: https://github.com/nowledge-co/htrio/pull/40
+[#41]: https://github.com/nowledge-co/htrio/pull/41
+[#42]: https://github.com/nowledge-co/htrio/pull/42
+[#43]: https://github.com/nowledge-co/htrio/pull/43
+[#44]: https://github.com/nowledge-co/htrio/pull/44
 
 ## 0.1.0 - 2026-11-11
 
