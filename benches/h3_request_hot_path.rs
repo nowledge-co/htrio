@@ -160,9 +160,31 @@ async fn run_discover_hit_case(server: &LocalServer, iterations: usize, samples:
     );
 }
 
-fn run_generation_case(threads: usize, iterations: usize, samples: usize) {
+fn run_generation_latency_1t(iterations: usize, samples: usize) {
     let cache = AltSvcCache::new();
-    let mut times = Vec::with_capacity(samples);
+    let mut ns_per_read = Vec::with_capacity(samples);
+    for _ in 0..samples {
+        let started = Instant::now();
+        let mut acc = 0u64;
+        for _ in 0..iterations {
+            acc = acc.wrapping_add(black_box(cache.generation()));
+        }
+        black_box(acc);
+        ns_per_read.push(started.elapsed().as_secs_f64() * 1e9 / iterations as f64);
+    }
+    ns_per_read.sort_by(f64::total_cmp);
+    println!(
+        "{{\"case\":\"generation_1t_latency\",\"threads\":1,\"iterations\":{},\"samples\":{},\"median_ns_per_read\":{:.2},\"ns_per_read_samples\":{:?}}}",
+        iterations,
+        samples,
+        ns_per_read[samples / 2],
+        ns_per_read
+    );
+}
+
+fn run_generation_throughput(threads: usize, iterations: usize, samples: usize) {
+    let cache = AltSvcCache::new();
+    let mut mops_per_sec = Vec::with_capacity(samples);
     for _ in 0..samples {
         let elapsed = std::thread::scope(|scope| {
             let ready = Arc::new(Barrier::new(threads + 1));
@@ -191,17 +213,17 @@ fn run_generation_case(threads: usize, iterations: usize, samples: usize) {
             }
             started.elapsed()
         });
-        times.push(elapsed.as_secs_f64() * 1e9 / (iterations * threads) as f64);
+        mops_per_sec.push((iterations * threads) as f64 / elapsed.as_secs_f64() / 1e6);
     }
-    times.sort_by(f64::total_cmp);
+    mops_per_sec.sort_by(f64::total_cmp);
     println!(
-        "{{\"case\":\"generation_{}t\",\"threads\":{},\"iterations_per_thread\":{},\"samples\":{},\"median_ns_per_read\":{:.2},\"ns_per_read_samples\":{:?}}}",
+        "{{\"case\":\"generation_{}t_throughput\",\"threads\":{},\"iterations_per_thread\":{},\"samples\":{},\"median_mops_per_sec\":{:.2},\"mops_per_sec_samples\":{:?}}}",
         threads,
         threads,
         iterations,
         samples,
-        times[samples / 2],
-        times
+        mops_per_sec[samples / 2],
+        mops_per_sec
     );
 }
 
@@ -222,7 +244,8 @@ fn main() {
         }
     }
 
-    run_generation_case(4, gen_iterations, samples);
+    run_generation_latency_1t(gen_iterations, samples);
+    run_generation_throughput(4, gen_iterations, samples);
 
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(2)
