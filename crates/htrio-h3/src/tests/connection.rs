@@ -1061,3 +1061,133 @@ where
         .unwrap();
     stream.finish().await.unwrap();
 }
+
+#[tokio::test]
+async fn send_request_or_return_preserves_request_on_pre_open_and_post_open_goaway() {
+    use crate::priority::Priority;
+    use http::Method;
+
+    init_tracing();
+
+    // Limit server to 1 concurrent bidi stream so Request 2 deterministically blocks inside
+    // `poll_open_bidi` and then hits the post-open `check_peer_connection_closing()` branch
+    // when stream 1 finishes after GOAWAY.
+    let mut pair = Pair::default();
+    pair.with_max_bidi_streams(1);
+    let mut server = pair.server();
+
+    let (stream1_held_tx, stream1_held_rx) = tokio::sync::oneshot::channel::<()>();
+    let (goaway_ready_tx, goaway_ready_rx) = tokio::sync::oneshot::channel::<()>();
+
+    let server_fut = async move {
+        let conn = server.next().await;
+        let mut h3_conn = server::Connection::new(conn).await.unwrap();
+        let resolver = h3_conn.accept().await.unwrap().unwrap();
+        let (_req, mut stream1) = resolver.resolve_request().await.unwrap();
+        // Hold stream 1 open while Request 2 blocks in `poll_open_bidi`.
+        let _ = stream1_held_tx.send(());
+        goaway_ready_rx.await.unwrap();
+        // Deliver GOAWAY first, then drain + finish + drop stream 1 so Quinn grants
+        // MAX_STREAMS(2) and wakes Request 2's `poll_open_bidi` into the post-open GOAWAY check.
+        h3_conn.shutdown(0).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(15)).await;
+        while stream1.recv_data().await.unwrap().is_some() {}
+        stream1
+            .send_response(Response::builder().status(StatusCode::OK).body(()).unwrap())
+            .await
+            .unwrap();
+        stream1.finish().await.unwrap();
+        drop(stream1);
+        let _ = h3_conn.accept().await;
+    };
+
+    let client_fut = async {
+        let (mut driver, mut send_request) = client::new(pair.client().await).await.unwrap();
+        let driver_task = tokio::spawn(async move {
+            let _ = future::poll_fn(|cx| driver.poll_close(cx)).await;
+        });
+
+        // Request 1 occupies the sole allowed bidi stream.
+        let mut stream1 = send_request
+            .send_request(Request::get("https://localhost/hold").body(()).unwrap())
+            .await
+            .unwrap();
+        stream1.finish().await.unwrap();
+        stream1_held_rx.await.unwrap();
+
+        // Request 2 enters `send_request_or_return` while the connection is still valid,
+        // blocking inside `poll_open_bidi`.
+        let mut req2 = Request::builder()
+            .method(Method::POST)
+            .uri("https://localhost/post-open?keep=1")
+            .header("x-custom", "post-open-val")
+            .body(())
+            .unwrap();
+        let prio2 = Priority::new(2, true).unwrap();
+        req2.extensions_mut().insert(prio2);
+
+        let mut send_request_2 = send_request.clone();
+        let req2_task =
+            tokio::spawn(async move { send_request_2.send_request_or_return(req2).await });
+
+        // Give req2_task a turn to enter `poll_open_bidi` before triggering GOAWAY + releasing stream 1.
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        let _ = goaway_ready_tx.send(());
+
+        let err2 = match tokio::time::timeout(Duration::from_secs(3), req2_task)
+            .await
+            .expect("req2 must complete after GOAWAY + stream release")
+            .unwrap()
+        {
+            Ok(_) => panic!("req2 must fail with RequestNotSent after post-open GOAWAY"),
+            Err(err) => err,
+        };
+        let (returned2, stream_err2) = *err2;
+        assert!(
+            stream_err2.is_request_not_sent(),
+            "post-open GOAWAY must report RequestNotSent, got: {stream_err2:?}"
+        );
+        let returned2 =
+            returned2.expect("original request must be returned intact on RequestNotSent");
+        assert_eq!(returned2.method(), Method::POST);
+        assert_eq!(returned2.uri(), "https://localhost/post-open?keep=1");
+        assert_eq!(
+            returned2.headers().get("x-custom").unwrap(),
+            "post-open-val"
+        );
+        assert_eq!(returned2.extensions().get::<Priority>(), Some(&prio2));
+
+        // Also verify the pre-open GOAWAY check (`check_peer_connection_closing` before `poll_open_bidi`).
+        let mut req3 = Request::builder()
+            .method(Method::PUT)
+            .uri("https://localhost/pre-open?k=2")
+            .header("x-pre", "pre-open-val")
+            .body(())
+            .unwrap();
+        let prio3 = Priority::new(5, false).unwrap();
+        req3.extensions_mut().insert(prio3);
+        let err3 = match send_request.send_request_or_return(req3).await {
+            Ok(_) => panic!("pre-open GOAWAY must fail with RequestNotSent"),
+            Err(err) => err,
+        };
+        let (returned3, stream_err3) = *err3;
+        assert!(stream_err3.is_request_not_sent());
+        let returned3 = returned3.expect("pre-open GOAWAY must return original request");
+        assert_eq!(returned3.method(), Method::PUT);
+        assert_eq!(returned3.uri(), "https://localhost/pre-open?k=2");
+        assert_eq!(returned3.headers().get("x-pre").unwrap(), "pre-open-val");
+        assert_eq!(returned3.extensions().get::<Priority>(), Some(&prio3));
+
+        assert_eq!(
+            stream1.recv_response().await.unwrap().status(),
+            StatusCode::OK
+        );
+        driver_task.abort();
+    };
+
+    tokio::time::timeout(Duration::from_secs(5), async {
+        tokio::join!(server_fut, client_fut);
+    })
+    .await
+    .expect("pre-open and post-open GOAWAY recovery test must not hang");
+}

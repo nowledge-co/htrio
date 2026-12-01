@@ -7,6 +7,7 @@
 //! Persistence is application-controlled through snapshots; the client never writes to disk.
 
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime};
 
@@ -30,6 +31,7 @@ const BROKEN_BACKOFF: Duration = Duration::from_secs(300);
 #[derive(Clone, Debug)]
 pub struct AltSvcCache {
     inner: Arc<Mutex<State>>,
+    generation: Arc<AtomicU64>,
     capacity: usize,
 }
 
@@ -103,6 +105,7 @@ impl AltSvcCache {
     pub fn with_capacity(capacity: usize) -> Self {
         Self {
             inner: Arc::new(Mutex::new(State::default())),
+            generation: Arc::new(AtomicU64::new(0)),
             capacity,
         }
     }
@@ -131,6 +134,9 @@ impl AltSvcCache {
                 .retain(|alt| alt.persist && alt.expires > now);
             !entry.alternatives.is_empty()
         });
+        // Publish with Release after evictions complete so Acquire readers never
+        // observe the new generation before non-persistent entries are removed.
+        self.generation.store(state.generation, Ordering::Release);
     }
 
     /// Return the number of origins with unexpired alternatives.
@@ -232,11 +238,9 @@ impl AltSvcCache {
         }
     }
 
+    #[inline]
     pub(crate) fn generation(&self) -> u64 {
-        self.inner
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .generation
+        self.generation.load(Ordering::Acquire)
     }
 
     #[cfg(test)]
@@ -948,5 +952,23 @@ mod tests {
         headers.insert("alt-svc", "h3=\":443\"; ma=60".parse().unwrap());
         cache.observe(&origin, StatusCode::OK, &headers, Duration::ZERO);
         assert_eq!(cache.candidates(&origin).len(), 1);
+    }
+
+    #[test]
+    fn cloned_alt_svc_cache_shares_atomic_generation_across_network_changes() {
+        let cache = AltSvcCache::new();
+        let cloned = cache.clone();
+        let origin: Uri = "https://atomic.test/".parse().unwrap();
+        let mut headers = HeaderMap::new();
+        headers.insert("alt-svc", "h3=\":443\"; ma=60".parse().unwrap());
+        cache.observe(&origin, StatusCode::OK, &headers, Duration::ZERO);
+        assert_eq!(cache.generation(), 0);
+        assert_eq!(cloned.generation(), 0);
+        assert_eq!(cloned.candidates(&origin).len(), 1);
+
+        cache.network_changed();
+        assert_eq!(cache.generation(), 1);
+        assert_eq!(cloned.generation(), 1);
+        assert!(cloned.candidates(&origin).is_empty());
     }
 }

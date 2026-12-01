@@ -158,6 +158,18 @@ impl H3Client {
                         {
                             break true;
                         }
+                        let logger = self.connector.logger();
+                        if logger.is_enabled(crate::logging::LogLevel::Trace, "htrio::h3::pool") {
+                            let origin_str = crate::logging::sanitize_origin(origin);
+                            let alt_str = key.2.as_str();
+                            logger.emit(
+                                crate::logging::LogLevel::Trace,
+                                "htrio::h3::pool",
+                                "h3_pool_hit",
+                                &[("origin", origin_str.as_str()), ("alternative", alt_str)],
+                                format_args!("reusing pooled HTTP/3 connection"),
+                            );
+                        }
                         trace!("getting HTTP/3 client from pool with key {key:?}");
                         return Ok(client);
                     }
@@ -389,24 +401,19 @@ impl H3Client {
         if proxy.is_some_and(|proxy| proxy.uri().scheme_str() == Some("socks5h")) {
             return Vec::new();
         }
-        let Ok(Ok(endpoints)) =
+        let Ok(Ok(cached)) =
             tokio::time::timeout(Duration::from_millis(200), self.connector.discover(origin)).await
         else {
             return Vec::new();
         };
-        endpoints
-            .into_iter()
-            .filter_map(|endpoint| {
-                format!("{}:{}", endpoint.target, endpoint.port)
-                    .parse()
-                    .ok()
-                    .map(|authority| {
-                        crate::alt_svc::Alternative::service(
-                            authority,
-                            endpoint.ttl,
-                            endpoint.ech_config_list.is_some(),
-                        )
-                    })
+        cached
+            .iter()
+            .map(|entry| {
+                crate::alt_svc::Alternative::service(
+                    entry.authority.clone(),
+                    entry.ttl,
+                    entry.requires_ech,
+                )
             })
             .collect()
     }

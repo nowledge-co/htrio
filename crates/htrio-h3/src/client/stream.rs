@@ -245,6 +245,21 @@ where
         self.inner.send_data(buf).await
     }
 
+    /// Try to send a single DATA frame and close the send stream without yielding.
+    ///
+    /// Returns `Ok(true)` if the entire frame and FIN were written immediately.
+    /// Returns `Ok(false)` if transport flow control blocked the write; any unsent
+    /// bytes remain buffered on the stream and must be completed asynchronously via
+    /// [`flush_and_finish`](Self::flush_and_finish).
+    pub fn try_send_data_and_finish(&mut self, buf: B) -> Result<bool, StreamError> {
+        self.inner.try_send_data_and_finish(buf)
+    }
+
+    /// Flush any pending buffered send data and close the request's send direction.
+    pub async fn flush_and_finish(&mut self) -> Result<(), StreamError> {
+        self.inner.flush_and_finish().await
+    }
+
     /// Stop a stream with an error code
     ///
     /// The code can be [`Code::H3_NO_ERROR`].

@@ -74,6 +74,12 @@ impl Pair {
             .initial_rtt(Duration::from_millis(10));
     }
 
+    pub fn with_max_bidi_streams(&mut self, max: u32) {
+        Arc::get_mut(&mut self.config)
+            .unwrap()
+            .max_concurrent_bidi_streams(quinn::VarInt::from_u32(max));
+    }
+
     pub fn server_inner(&mut self) -> h3_quinn::Endpoint {
         let mut crypto = rustls::ServerConfig::builder_with_provider(Arc::new(
             rustls::crypto::ring::default_provider(),

@@ -1041,3 +1041,438 @@ async fn waiter_invalidated_by_network_change_recomputes_ech_policy_across_multi
     h3_b_task.abort();
     tcp_task.abort();
 }
+
+/// Helper that creates an H3 server with an optional custom stream receive window to
+/// deterministically exercise QUIC flow-control backpressure on small reusable POST bodies.
+fn make_h3_endpoint_with_window(
+    cert: rustls::pki_types::CertificateDer<'static>,
+    key: rustls::pki_types::PrivateKeyDer<'static>,
+    stream_receive_window: Option<u32>,
+) -> quinn::Endpoint {
+    let mut tls = rustls::ServerConfig::builder_with_provider(Arc::new(
+        rustls::crypto::aws_lc_rs::default_provider(),
+    ))
+    .with_protocol_versions(&[&rustls::version::TLS13])
+    .unwrap()
+    .with_no_client_auth()
+    .with_single_cert(vec![cert], key)
+    .unwrap();
+    tls.alpn_protocols = vec![b"h3".to_vec()];
+    let mut quic = quinn::ServerConfig::with_crypto(Arc::new(
+        quinn::crypto::rustls::QuicServerConfig::try_from(tls).unwrap(),
+    ));
+    if let Some(window) = stream_receive_window {
+        let mut transport = quinn::TransportConfig::default();
+        transport.stream_receive_window(quinn::VarInt::from_u32(window));
+        quic.transport_config(Arc::new(transport));
+    }
+    quinn::Endpoint::server(quic, "127.0.0.1:0".parse().unwrap()).unwrap()
+}
+
+/// Verifies BOTH the inline single-chunk reusable POST fast path (small JSON payload) AND the
+/// flow-control-blocked fallback (`try_send_data_and_finish -> Ok(false)` -> `finish_pending_send`)
+/// under a tiny 256-byte peer stream receive window with full-duplex early response headers.
+#[tokio::test]
+async fn reusable_post_body_inline_and_flow_control_fallback_preserve_full_duplex_echo() {
+    use bytes::Buf as _;
+
+    let (cert, key) = make_cert();
+    let endpoint = make_h3_endpoint_with_window(cert.clone(), key, Some(256));
+    let addr = endpoint.local_addr().unwrap();
+
+    let server_task = tokio::spawn(async move {
+        while let Some(incoming) = endpoint.accept().await {
+            tokio::spawn(async move {
+                let Ok(conn) = incoming.await else { return };
+                let Ok(mut h3_conn) =
+                    h3::server::Connection::<_, Bytes>::new(h3_quinn::Connection::new(conn)).await
+                else {
+                    return;
+                };
+                while let Ok(Some(resolver)) = h3_conn.accept().await {
+                    tokio::spawn(async move {
+                        let Ok((req, mut stream)) = resolver.resolve_request().await else {
+                            return;
+                        };
+                        let tag = req
+                            .headers()
+                            .get("x-req-tag")
+                            .and_then(|v| v.to_str().ok())
+                            .unwrap_or("")
+                            .to_owned();
+                        // Send 200 OK headers BEFORE reading the request body (full-duplex!).
+                        let _ = stream
+                            .send_response(
+                                Response::builder()
+                                    .status(StatusCode::OK)
+                                    .header("x-echo-tag", tag)
+                                    .body(())
+                                    .unwrap(),
+                            )
+                            .await;
+                        let mut received = Vec::new();
+                        while let Ok(Some(mut chunk)) = stream.recv_data().await {
+                            while chunk.has_remaining() {
+                                let slice = chunk.chunk();
+                                received.extend_from_slice(slice);
+                                let len = slice.len();
+                                chunk.advance(len);
+                            }
+                        }
+                        let _ = stream.send_data(Bytes::from(received)).await;
+                        let _ = stream.finish().await;
+                    });
+                }
+            });
+        }
+    });
+
+    let client = htrio::Client::builder()
+        .no_proxy()
+        .http3_prior_knowledge()
+        .tls_certs_only([htrio::Certificate::from_der(cert.as_ref()).unwrap()])
+        .resolve("origin.test", addr)
+        .build()
+        .unwrap();
+    let url = format!("https://origin.test:{}/echo", addr.port());
+
+    // 1. Tiny reusable body (fits in the 256-byte window -> synchronous inline fast path).
+    let small_payload = br#"{"op":"ping","ok":true}"#.to_vec();
+    let resp_small = client
+        .post(&url)
+        .header("x-req-tag", "small-inline")
+        .body(small_payload.clone())
+        .send()
+        .await
+        .expect("small inline POST must succeed");
+    assert_eq!(resp_small.version(), htrio::Version::HTTP_3);
+    assert_eq!(resp_small.status(), StatusCode::OK);
+    assert_eq!(
+        resp_small.headers().get("x-echo-tag").unwrap(),
+        "small-inline"
+    );
+    assert_eq!(resp_small.bytes().await.unwrap().as_ref(), small_payload);
+
+    // 2. 32 KiB reusable body (<= 64 KiB inline threshold, but >> 256-byte stream window ->
+    //    deterministically triggers Ok(false) fallback to finish_pending_send while the server
+    //    sends 200 OK headers early before draining the request body).
+    let medium_payload: Vec<u8> = (0..(32 * 1024)).map(|i| (i % 251) as u8).collect();
+    let resp_medium = tokio::time::timeout(
+        Duration::from_secs(5),
+        client
+            .post(&url)
+            .header("x-req-tag", "window-fallback")
+            .body(medium_payload.clone())
+            .send(),
+    )
+    .await
+    .expect("flow-control fallback POST must not stall")
+    .expect("flow-control fallback POST must succeed");
+    assert_eq!(resp_medium.version(), htrio::Version::HTTP_3);
+    assert_eq!(resp_medium.status(), StatusCode::OK);
+    assert_eq!(
+        resp_medium.headers().get("x-echo-tag").unwrap(),
+        "window-fallback"
+    );
+    let echoed = tokio::time::timeout(Duration::from_secs(5), resp_medium.bytes())
+        .await
+        .expect("echoed body read must complete")
+        .expect("echoed body must succeed");
+    assert_eq!(echoed.as_ref(), medium_payload.as_slice());
+
+    server_task.abort();
+}
+
+/// When a server with a tiny receive window rejects a reusable POST body with `STOP_SENDING`
+/// and sends `413 Payload Too Large` without reading the body, the client must cleanly surface
+/// the `413` response instead of failing the request.
+#[tokio::test]
+async fn reusable_post_body_under_tiny_window_handles_peer_stop_sending_and_error_response() {
+    let (cert, key) = make_cert();
+    let endpoint = make_h3_endpoint_with_window(cert.clone(), key, Some(256));
+    let addr = endpoint.local_addr().unwrap();
+
+    let server_task = tokio::spawn(async move {
+        while let Some(incoming) = endpoint.accept().await {
+            tokio::spawn(async move {
+                let Ok(conn) = incoming.await else { return };
+                let Ok(mut h3_conn) =
+                    h3::server::Connection::<_, Bytes>::new(h3_quinn::Connection::new(conn)).await
+                else {
+                    return;
+                };
+                while let Ok(Some(resolver)) = h3_conn.accept().await {
+                    tokio::spawn(async move {
+                        let Ok((_, mut stream)) = resolver.resolve_request().await else {
+                            return;
+                        };
+                        stream.stop_sending(h3::error::Code::H3_NO_ERROR);
+                        let _ = stream
+                            .send_response(
+                                Response::builder()
+                                    .status(StatusCode::PAYLOAD_TOO_LARGE)
+                                    .body(())
+                                    .unwrap(),
+                            )
+                            .await;
+                        let _ = stream.send_data(Bytes::from_static(b"too-large")).await;
+                        let _ = stream.finish().await;
+                    });
+                }
+            });
+        }
+    });
+
+    let client = htrio::Client::builder()
+        .no_proxy()
+        .http3_prior_knowledge()
+        .tls_certs_only([htrio::Certificate::from_der(cert.as_ref()).unwrap()])
+        .resolve("origin.test", addr)
+        .build()
+        .unwrap();
+    let url = format!("https://origin.test:{}/reject", addr.port());
+
+    let payload = vec![b'x'; 32 * 1024];
+    let resp = tokio::time::timeout(
+        Duration::from_secs(5),
+        client.post(&url).body(payload).send(),
+    )
+    .await
+    .expect("rejected POST must not stall")
+    .expect("STOP_SENDING + 413 must surface HTTP response cleanly");
+    assert_eq!(resp.version(), htrio::Version::HTTP_3);
+    assert_eq!(resp.status(), StatusCode::PAYLOAD_TOO_LARGE);
+    assert_eq!(resp.text().await.unwrap(), "too-large");
+
+    server_task.abort();
+}
+
+/// Verifies that `send_request_or_return` (zero-preclone recovery) returns the intact request
+/// method, URI/query, custom headers, observable `Priority` extension, and reusable body when
+/// a pooled connection hits `RequestNotSent` during stream opening (post-open GOAWAY check),
+/// and that `Http3Transport::dispatch` recovers with `RecoveryReason::ConnectionRetired`.
+#[tokio::test]
+async fn goaway_recovery_without_precloning_preserves_custom_headers_and_reusable_body() {
+    use bytes::Buf as _;
+
+    let (cert, key) = make_cert();
+    let mut tls = rustls::ServerConfig::builder_with_provider(Arc::new(
+        rustls::crypto::aws_lc_rs::default_provider(),
+    ))
+    .with_protocol_versions(&[&rustls::version::TLS13])
+    .unwrap()
+    .with_no_client_auth()
+    .with_single_cert(vec![cert.clone()], key)
+    .unwrap();
+    tls.alpn_protocols = vec![b"h3".to_vec()];
+    let mut quic = quinn::ServerConfig::with_crypto(Arc::new(
+        quinn::crypto::rustls::QuicServerConfig::try_from(tls).unwrap(),
+    ));
+    // Restrict connection 1 to a single concurrent bidi stream so Request 2 selects the
+    // still-valid pooled connection 1, blocks inside `poll_open_bidi`, and then hits the
+    // post-open GOAWAY check when stream 1 finishes after `shutdown(0)`.
+    let mut transport = quinn::TransportConfig::default();
+    transport.max_concurrent_bidi_streams(quinn::VarInt::from_u32(1));
+    quic.transport_config(Arc::new(transport));
+    let endpoint = quinn::Endpoint::server(quic, "127.0.0.1:0".parse().unwrap()).unwrap();
+    let addr = endpoint.local_addr().unwrap();
+
+    let (stream1_held_tx, stream1_held_rx) = tokio::sync::oneshot::channel::<()>();
+    let (release_stream1_tx, release_stream1_rx) = tokio::sync::oneshot::channel::<()>();
+    let stream1_held_tx = Arc::new(std::sync::Mutex::new(Some(stream1_held_tx)));
+    let release_stream1_rx = Arc::new(std::sync::Mutex::new(Some(release_stream1_rx)));
+
+    let conn_count = Arc::new(AtomicUsize::new(0));
+    let server_task = tokio::spawn({
+        let conn_count = Arc::clone(&conn_count);
+        async move {
+            while let Some(incoming) = endpoint.accept().await {
+                let conn_id = conn_count.fetch_add(1, Ordering::SeqCst) + 1;
+                let stream1_held_tx = Arc::clone(&stream1_held_tx);
+                let release_stream1_rx = Arc::clone(&release_stream1_rx);
+                tokio::spawn(async move {
+                    let Ok(conn) = incoming.await else { return };
+                    let Ok(mut h3_conn) =
+                        h3::server::Connection::<_, Bytes>::new(h3_quinn::Connection::new(conn))
+                            .await
+                    else {
+                        return;
+                    };
+                    while let Ok(Some(resolver)) = h3_conn.accept().await {
+                        if conn_id == 1 {
+                            let Ok((_, mut stream1)) = resolver.resolve_request().await else {
+                                return;
+                            };
+                            if let Some(tx) = stream1_held_tx.lock().unwrap().take() {
+                                let _ = tx.send(());
+                            }
+                            let rx = release_stream1_rx.lock().unwrap().take();
+                            if let Some(rx) = rx {
+                                let _ = rx.await;
+                            }
+                            // Send GOAWAY while Request 2 is blocked in `poll_open_bidi`, then
+                            // drain + finish + drop stream 1 so Quinn opens the stream into the
+                            // post-open GOAWAY check.
+                            let _ = h3_conn.shutdown(0).await;
+                            tokio::time::sleep(Duration::from_millis(15)).await;
+                            while let Ok(Some(_)) = stream1.recv_data().await {}
+                            let _ = stream1
+                                .send_response(
+                                    Response::builder()
+                                        .status(StatusCode::OK)
+                                        .header("x-conn-id", "1")
+                                        .body(())
+                                        .unwrap(),
+                                )
+                                .await;
+                            let _ = stream1.finish().await;
+                            drop(stream1);
+                            continue;
+                        }
+                        tokio::spawn(async move {
+                            let Ok((req, mut stream)) = resolver.resolve_request().await else {
+                                return;
+                            };
+                            let method = req.method().as_str().to_owned();
+                            let path_and_query = req
+                                .uri()
+                                .path_and_query()
+                                .map(|pq| pq.as_str())
+                                .unwrap_or("")
+                                .to_owned();
+                            let trace = req
+                                .headers()
+                                .get("x-trace-id")
+                                .and_then(|v| v.to_str().ok())
+                                .unwrap_or("")
+                                .to_owned();
+                            let priority = req
+                                .headers()
+                                .get("priority")
+                                .and_then(|v| v.to_str().ok())
+                                .unwrap_or("")
+                                .to_owned();
+                            let mut body = Vec::new();
+                            while let Ok(Some(mut chunk)) = stream.recv_data().await {
+                                while chunk.has_remaining() {
+                                    let s = chunk.chunk();
+                                    body.extend_from_slice(s);
+                                    let len = s.len();
+                                    chunk.advance(len);
+                                }
+                            }
+                            let _ = stream
+                                .send_response(
+                                    Response::builder()
+                                        .status(StatusCode::OK)
+                                        .header("x-conn-id", conn_id.to_string())
+                                        .header("x-method-echo", method)
+                                        .header("x-pq-echo", path_and_query)
+                                        .header("x-trace-echo", trace)
+                                        .header("x-priority-echo", priority)
+                                        .body(())
+                                        .unwrap(),
+                                )
+                                .await;
+                            let _ = stream.send_data(Bytes::from(body)).await;
+                            let _ = stream.finish().await;
+                        });
+                    }
+                });
+            }
+        }
+    });
+
+    let (pool_hit_tx, pool_hit_rx) = tokio::sync::oneshot::channel::<()>();
+    let pool_hit_tx = Arc::new(std::sync::Mutex::new(Some(pool_hit_tx)));
+    let logger = htrio::logging::fn_logger(htrio::logging::LogLevel::Trace, move |record| {
+        if record.event() == "h3_pool_hit" {
+            if let Some(tx) = pool_hit_tx.lock().unwrap().take() {
+                let _ = tx.send(());
+            }
+        }
+    });
+
+    let client = htrio::Client::builder()
+        .no_proxy()
+        .logger(logger)
+        .http3_prior_knowledge()
+        .tls_certs_only([htrio::Certificate::from_der(cert.as_ref()).unwrap()])
+        .resolve("origin.test", addr)
+        .build()
+        .unwrap();
+    let hold_url = format!("https://origin.test:{}/hold", addr.port());
+    let post_url = format!("https://origin.test:{}/goaway-post?keep=1", addr.port());
+
+    // Request 1 establishes connection #1 and holds its sole concurrent bidi stream open.
+    let req1 = tokio::spawn({
+        let c = client.clone();
+        async move { c.get(&hold_url).send().await }
+    });
+    tokio::time::timeout(Duration::from_secs(2), stream1_held_rx)
+        .await
+        .expect("Request 1 must open and hold stream 1 on connection 1")
+        .unwrap();
+
+    // Request 2 reuses the still-valid connection #1 (`h3_pool_hit`), then blocks inside
+    // `send_request_or_return`'s `poll_open_bidi`.
+    let req2 = tokio::spawn({
+        let c = client.clone();
+        async move {
+            c.post(&post_url)
+                .header("x-trace-id", "trace-zero-clone-42")
+                .priority(htrio::http3::Priority::new(2, true).unwrap())
+                .body("payload-survives-goaway")
+                .send()
+                .await
+        }
+    });
+    tokio::time::timeout(Duration::from_secs(2), pool_hit_rx)
+        .await
+        .expect("Request 2 must select pooled connection 1 before GOAWAY")
+        .unwrap();
+    // Yield so Request 2 advances from `prepare` into `send_request_or_return`'s `poll_open_bidi`.
+    tokio::time::sleep(Duration::from_millis(15)).await;
+
+    // Trigger GOAWAY + finish stream 1 so Request 2 hits `RequestNotSent` on connection 1,
+    // reconstructs `Some(wire)` + reusable body, and retries on connection 2.
+    let _ = release_stream1_tx.send(());
+
+    let r1 = tokio::time::timeout(Duration::from_secs(2), req1)
+        .await
+        .expect("Request 1 must finish")
+        .unwrap()
+        .unwrap();
+    assert_eq!(r1.headers().get("x-conn-id").unwrap(), "1");
+
+    let r2 = tokio::time::timeout(Duration::from_secs(3), req2)
+        .await
+        .expect("Request 2 must recover cleanly after GOAWAY")
+        .unwrap()
+        .expect("POST after GOAWAY must succeed via ConnectionRetired recovery");
+    assert_eq!(r2.version(), htrio::Version::HTTP_3);
+    assert_eq!(r2.status(), StatusCode::OK);
+    let transport_info = r2
+        .extensions()
+        .get::<htrio::http3::TransportInfo>()
+        .expect("response must include TransportInfo");
+    assert_eq!(
+        transport_info.recovery,
+        Some(htrio::http3::RecoveryReason::ConnectionRetired),
+        "Request 2 must actually hit RequestNotSent on connection 1 and recover via ConnectionRetired"
+    );
+    assert_eq!(r2.headers().get("x-conn-id").unwrap(), "2");
+    assert_eq!(r2.headers().get("x-method-echo").unwrap(), "POST");
+    assert_eq!(
+        r2.headers().get("x-pq-echo").unwrap(),
+        "/goaway-post?keep=1"
+    );
+    assert_eq!(
+        r2.headers().get("x-trace-echo").unwrap(),
+        "trace-zero-clone-42"
+    );
+    assert_eq!(r2.headers().get("x-priority-echo").unwrap(), "u=2, i");
+    assert_eq!(r2.text().await.unwrap(), "payload-survives-goaway");
+
+    server_task.abort();
+}
