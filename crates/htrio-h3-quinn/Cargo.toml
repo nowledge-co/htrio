@@ -3,7 +3,7 @@ publish = ["crates-io"]
 edition = "2021"
 rust-version = "1.89"
 name = "htrio-h3-quinn"
-version = "0.0.11"
+version = "0.0.12"
 authors = ["Jean-Christophe BEGUE <jc.begue@pm.me>"]
 build = false
 autolib = false
@@ -42,18 +42,18 @@ version = "0.3.28"
 [dependencies.h3]
 package = "htrio-h3"
 path = "../htrio-h3"
-version = "0.0.9"
+version = "0.0.10"
 
 [dependencies.h3-datagram]
 package = "htrio-h3-datagram"
 path = "../htrio-h3-datagram"
-version = "0.0.3"
+version = "0.0.4"
 optional = true
 
 [dependencies.quinn]
 package = "htrio-quinn"
 path = "../htrio-quinn"
-version = "0.11.16"
+version = "0.11.18"
 features = ["futures-io"]
 default-features = false
 
