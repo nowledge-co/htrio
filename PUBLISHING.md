@@ -53,7 +53,7 @@ packages in dependency order, and creates the GitHub release only after registry
 read-back succeeds:
 
 ```sh
-gh workflow run release.yml -f tag=v0.6.1
+gh workflow run release.yml -f tag=v0.6.2
 ```
 
 For an emergency manual release, authenticate with `cargo login` or a Cargo
@@ -161,12 +161,15 @@ For v0.6.1, publish all seven packages in dependency order:
 | `htrio-h3-quinn` | `0.0.13` | `htrio-h3 = 0.0.11`, `htrio-h3-datagram = 0.0.5` (optional), `htrio-quinn >= 0.11.19` |
 | `htrio` | `0.6.1` | `htrio-h3 = 0.0.11`, `htrio-h3-quinn = 0.0.13`, `htrio-quinn >= 0.11.19` |
 
+For v0.6.2, publish only `htrio` at `0.6.2`. Its HTTP/3 and QUIC sibling
+packages retain their v0.6.1 versions.
+
 Published versions cannot be overwritten. The release script is safe to retry:
 it inspects crates.io before each upload and waits for registry visibility before
 publishing dependants. Do not bump versions merely to retry an upload whose
 outcome is unknown.
 
-After publication, verify `htrio = "0.6.1"` from a new project outside this
-workspace, including the default HTTP/3 dependencies. Create `v0.6.1` only after
+After publication, verify `htrio = "0.6.2"` from a new project outside this
+workspace, including the default HTTP/3 dependencies. Create `v0.6.2` only after
 the release commit passes CI, then dispatch the release workflow with that exact
 tag. Never move or recreate an existing release tag.
