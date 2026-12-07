@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.6.2 - 2026-12-07
+
+- Require `serde_json >= 1.0.157` to address RUSTSEC-2026-0649 and
+  RUSTSEC-2026-0650 for consumers using the JSON feature.
+- Require `pin-project-lite >= 0.2.19` and update the workspace and fuzz
+  lockfiles to avoid the yanked 0.2.18 release.
+- Move macOS regression validation from hosted GitHub Actions to local review.
+
 ## 0.6.1 - 2026-12-07
 
 - Reject malformed HTTP/3 frame payloads and duplicate pseudo-headers or Host fields.
