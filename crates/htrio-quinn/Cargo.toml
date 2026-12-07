@@ -3,7 +3,7 @@ publish = ["crates-io"]
 edition = "2021"
 rust-version = "1.89"
 name = "htrio-quinn"
-version = "0.11.18"
+version = "0.11.19"
 build = "build.rs"
 autolib = false
 autobins = false
@@ -155,7 +155,7 @@ optional = true
 version = "0.2"
 
 [dependencies.proto]
-version = "0.11.25"
+version = "0.11.26"
 default-features = false
 package = "htrio-quinn-proto"
 path = "../htrio-quinn-proto"
@@ -186,7 +186,7 @@ features = ["std"]
 default-features = false
 
 [dependencies.udp]
-version = "0.5"
+version = "0.5.17"
 features = ["tracing"]
 default-features = false
 package = "htrio-quinn-udp"

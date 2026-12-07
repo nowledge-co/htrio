@@ -1483,7 +1483,7 @@ dependencies = [
 
 [[package]]
 name = "htrio"
-version = "0.6.0"
+version = "0.6.1"
 dependencies = [
  "base64 0.23.1",
  "brotli 8.0.4",
@@ -1540,7 +1540,7 @@ dependencies = [
 
 [[package]]
 name = "htrio-h3"
-version = "0.0.10"
+version = "0.0.11"
 dependencies = [
  "assert_matches",
  "bytes",
@@ -1562,7 +1562,7 @@ dependencies = [
 
 [[package]]
 name = "htrio-h3-datagram"
-version = "0.0.4"
+version = "0.0.5"
 dependencies = [
  "bytes",
  "htrio-h3",
@@ -1572,7 +1572,7 @@ dependencies = [
 
 [[package]]
 name = "htrio-h3-quinn"
-version = "0.0.12"
+version = "0.0.13"
 dependencies = [
  "bytes",
  "futures",
@@ -1586,7 +1586,7 @@ dependencies = [
 
 [[package]]
 name = "htrio-quinn"
-version = "0.11.18"
+version = "0.11.19"
 dependencies = [
  "anyhow",
  "async-io",
@@ -1618,7 +1618,7 @@ dependencies = [
 
 [[package]]
 name = "htrio-quinn-proto"
-version = "0.11.25"
+version = "0.11.26"
 dependencies = [
  "arbitrary",
  "assert_matches",
@@ -1649,7 +1649,7 @@ dependencies = [
 
 [[package]]
 name = "htrio-quinn-udp"
-version = "0.5.16"
+version = "0.5.17"
 dependencies = [
  "cfg_aliases",
  "criterion",
