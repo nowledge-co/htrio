@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.6.1 - 2026-12-07
+
+- Reject malformed HTTP/3 frame payloads and duplicate pseudo-headers or Host fields.
+- Reject duplicate QUIC extension transport parameters.
+- Initialize UDP receive address storage before passing it to the operating system.
+- Update workspace package versions and dependency requirements so registry consumers
+  receive these fixes.
+
 ## 0.6.0 - 2026-12-01
 
 ### Features
