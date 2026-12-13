@@ -214,12 +214,26 @@ impl Iterator for HeaderIter {
 impl TryFrom<Vec<HeaderField>> for Header {
     type Error = HeaderError;
     fn try_from(headers: Vec<HeaderField>) -> Result<Self, Self::Error> {
-        let mut fields = HeaderMap::with_capacity(headers.len());
+        let mut fields = HeaderMap::try_with_capacity(headers.len())
+            .map_err(|_| HeaderError::HeaderMapCapacityExceeded)?;
         let mut pseudo = Pseudo::default();
+        let mut regular_field_seen = false;
 
         for field in headers.into_iter() {
             let (name, value) = field.into_inner();
             match Field::parse(name, value)? {
+                Field::Header((n, v)) => {
+                    regular_field_seen = true;
+                    fields
+                        .try_append(n, v)
+                        .map_err(|_| HeaderError::HeaderMapCapacityExceeded)?;
+                }
+                _ if regular_field_seen => {
+                    //= https://www.rfc-editor.org/rfc/rfc9114#section-4.3
+                    //# All pseudo-header fields MUST appear in the header section before
+                    //# regular header fields.
+                    return Err(HeaderError::PseudoAfterRegularField);
+                }
                 Field::Method(m) => {
                     set_pseudo(&mut pseudo.method, m, ":method")?;
                     pseudo.len += 1;
@@ -239,9 +253,6 @@ impl TryFrom<Vec<HeaderField>> for Header {
                 Field::Status(s) => {
                     set_pseudo(&mut pseudo.status, s, ":status")?;
                     pseudo.len += 1;
-                }
-                Field::Header((n, v)) => {
-                    fields.append(n, v);
                 }
                 Field::Protocol(p) => {
                     set_pseudo(&mut pseudo.protocol, p, ":protocol")?;
@@ -459,6 +470,7 @@ impl Pseudo {
 
 #[derive(Debug)]
 pub enum HeaderError {
+    HeaderMapCapacityExceeded,
     InvalidHeaderName(String),
     InvalidHeaderValue(String),
     InvalidRequest(http::Error),
@@ -466,6 +478,7 @@ pub enum HeaderError {
     MissingStatus,
     MissingAuthority,
     ContradictedAuthority,
+    PseudoAfterRegularField,
     DuplicatePseudoHeader(&'static str),
     DuplicateHost,
 }
@@ -496,6 +509,7 @@ impl std::error::Error for HeaderError {}
 impl fmt::Display for HeaderError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            HeaderError::HeaderMapCapacityExceeded => write!(f, "header map capacity exceeded"),
             HeaderError::InvalidHeaderName(h) => write!(f, "invalid header name: {}", h),
             HeaderError::InvalidHeaderValue(v) => write!(f, "invalid header value: {}", v),
             HeaderError::InvalidRequest(r) => write!(f, "invalid request: {}", r),
@@ -504,6 +518,12 @@ impl fmt::Display for HeaderError {
             HeaderError::MissingAuthority => write!(f, "missing authority"),
             HeaderError::ContradictedAuthority => {
                 write!(f, "uri and authority field are in contradiction")
+            }
+            HeaderError::PseudoAfterRegularField => {
+                write!(
+                    f,
+                    "pseudo-header field appeared after a regular header field"
+                )
             }
             HeaderError::DuplicatePseudoHeader(name) => {
                 write!(f, "duplicate pseudo-header field: {}", name)
@@ -517,6 +537,31 @@ impl fmt::Display for HeaderError {
 mod tests {
     use super::*;
     use assert_matches::assert_matches;
+
+    #[test]
+    fn rejects_too_many_header_fields() {
+        let fields = vec![(b"x-test", b"value").into(); 1 << 16];
+        assert_matches!(
+            Header::try_from(fields),
+            Err(HeaderError::HeaderMapCapacityExceeded)
+        );
+    }
+
+    #[test]
+    fn rejects_pseudo_header_after_regular_field() {
+        //= https://www.rfc-editor.org/rfc/rfc9114#section-4.3
+        //= type=test
+        //# All pseudo-header fields MUST appear in the header section before
+        //# regular header fields.
+        assert_matches!(
+            Header::try_from(vec![
+                (b":method", Method::GET.as_str()).into(),
+                (b"x-test", b"value").into(),
+                (b":path", b"/").into(),
+            ]),
+            Err(HeaderError::PseudoAfterRegularField)
+        );
+    }
 
     #[test]
     fn request_has_no_authority_nor_host() {

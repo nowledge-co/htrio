@@ -342,7 +342,7 @@ where
         let request_stream = RequestStream {
             pending_response: None,
             inner: connection::RequestStream::new(
-                FrameStream::new(BufRecvStream::new(stream))
+                FrameStream::with_shared(BufRecvStream::new(stream), self.conn_state.clone())
                     .with_max_frame_size(self.max_frame_size),
                 self.max_field_section_size,
                 self.conn_state.clone(),
