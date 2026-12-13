@@ -16,11 +16,11 @@ use tracing::{instrument, warn};
 use crate::{
     config::Config,
     error::{
+        Code, ConnectionError, StreamError,
         connection_error_creators::{
             CloseRawQuicConnection, CloseStream, HandleFrameStreamErrorOnRequestStream,
         },
         internal_error::InternalConnectionError,
-        Code, ConnectionError, StreamError,
     },
     frame::{FrameStream, FrameStreamError},
     proto::{
@@ -345,10 +345,10 @@ where
         T: From<VarInt> + PartialOrd<T> + Copy,
         VarInt: From<T>,
     {
-        if let Some(sent_id) = sent_closing {
-            if *sent_id <= max_id {
-                return Ok(());
-            }
+        if let Some(sent_id) = sent_closing
+            && *sent_id <= max_id
+        {
+            return Ok(());
         }
 
         *sent_closing = Some(max_id);
@@ -696,13 +696,15 @@ where
                     match stream.poll_data(cx) {
                         Poll::Pending => break,
                         Poll::Ready(Err(error)) => {
-                            return Err(self.handle_critical_stream_error(error))
+                            return Err(self.handle_critical_stream_error(error));
                         }
                         Poll::Ready(Ok(None)) => {
-                            return Err(self.handle_connection_error(InternalConnectionError::new(
-                                Code::H3_CLOSED_CRITICAL_STREAM,
-                                "QPACK stream closed".into(),
-                            )))
+                            return Err(self.handle_connection_error(
+                                InternalConnectionError::new(
+                                    Code::H3_CLOSED_CRITICAL_STREAM,
+                                    "QPACK stream closed".into(),
+                                ),
+                            ));
                         }
                         Poll::Ready(Ok(Some(mut bytes))) => {
                             if input.len().saturating_add(bytes.remaining()) > 128 * 1024 {
@@ -815,19 +817,19 @@ where
             //# Like the server,
             //# the client MAY send subsequent GOAWAY frames so long as the specified
             //# push ID is no greater than any previously sent value.
-            if let Some(prev_id) = recv_closing.map(VarInt::from) {
-                if prev_id < id {
-                    //= https://www.rfc-editor.org/rfc/rfc9114#section-5.2
-                    //# Receiving a GOAWAY containing a larger identifier than previously
-                    //# received MUST be treated as a connection error of type H3_ID_ERROR.
-                    return Err(self.handle_connection_error(InternalConnectionError::new(
-                        Code::H3_ID_ERROR,
-                        format!(
-                            "received a GoAway ({}) greater than the former one ({})",
-                            id, prev_id
-                        ),
-                    )));
-                }
+            if let Some(prev_id) = recv_closing.map(VarInt::from)
+                && prev_id < id
+            {
+                //= https://www.rfc-editor.org/rfc/rfc9114#section-5.2
+                //# Receiving a GOAWAY containing a larger identifier than previously
+                //# received MUST be treated as a connection error of type H3_ID_ERROR.
+                return Err(self.handle_connection_error(InternalConnectionError::new(
+                    Code::H3_ID_ERROR,
+                    format!(
+                        "received a GoAway ({}) greater than the former one ({})",
+                        id, prev_id
+                    ),
+                )));
             }
             *recv_closing = Some(id.into());
             self.set_closing();
@@ -861,19 +863,18 @@ where
         //# sent when application-layer padding is desired.  They MAY also be
         //# sent on connections where no data is currently being transferred.
         if let GreaseStatus::Started(stream) = &mut self.grease_step {
-            if let Some(stream) = stream {
-                if stream
+            if let Some(stream) = stream
+                && stream
                     .send_data((StreamType::grease(), Frame::Grease))
                     .is_err()
-                {
-                    self.send_grease_stream_flag = false;
+            {
+                self.send_grease_stream_flag = false;
 
-                    #[cfg(feature = "tracing")]
-                    warn!("write data on grease stream failed with");
+                #[cfg(feature = "tracing")]
+                warn!("write data on grease stream failed with");
 
-                    return Poll::Ready(());
-                };
-            }
+                return Poll::Ready(());
+            };
             self.grease_step = GreaseStatus::DataPrepared(stream.take());
         };
 
@@ -998,13 +999,13 @@ where
     pub fn poll_recv_data(
         &mut self,
         cx: &mut Context<'_>,
-    ) -> Poll<Result<Option<impl Buf>, StreamError>> {
+    ) -> Poll<Result<Option<impl Buf + use<S, B>>, StreamError>> {
         if !self.stream.has_data() {
             match ready!(self.stream.poll_next(cx)) {
                 Err(frame_stream_error) => {
                     return Poll::Ready(Err(
                         self.handle_frame_stream_error_on_request_stream(frame_stream_error)
-                    ))
+                    ));
                 }
                 Ok(None) => return Poll::Ready(Ok(None)),
                 Ok(Some(Frame::Headers(encoded))) => {
@@ -1058,46 +1059,47 @@ where
         &mut self,
         cx: &mut Context<'_>,
     ) -> Poll<Result<Option<HeaderMap>, StreamError>> {
-        let trailers = if let Some(encoded) = self.trailers.take() {
-            encoded
-        } else {
-            match ready!(self.stream.poll_next(cx)) {
-                Err(frame_stream_error) => {
-                    return Poll::Ready(Err(
-                        self.handle_frame_stream_error_on_request_stream(frame_stream_error)
-                    ))
-                }
-                Ok(None) => return Poll::Ready(Ok(None)),
-                Ok(Some(Frame::Headers(encoded))) => encoded,
-                Ok(Some(other_frame)) => {
-                    //= https://www.rfc-editor.org/rfc/rfc9114#section-4.1
-                    //# Receipt of an invalid sequence of frames MUST be treated as a
-                    //# connection error of type H3_FRAME_UNEXPECTED.
+        let trailers = match self.trailers.take() {
+            Some(encoded) => encoded,
+            _ => {
+                match ready!(self.stream.poll_next(cx)) {
+                    Err(frame_stream_error) => {
+                        return Poll::Ready(Err(
+                            self.handle_frame_stream_error_on_request_stream(frame_stream_error)
+                        ));
+                    }
+                    Ok(None) => return Poll::Ready(Ok(None)),
+                    Ok(Some(Frame::Headers(encoded))) => encoded,
+                    Ok(Some(other_frame)) => {
+                        //= https://www.rfc-editor.org/rfc/rfc9114#section-4.1
+                        //# Receipt of an invalid sequence of frames MUST be treated as a
+                        //# connection error of type H3_FRAME_UNEXPECTED.
 
-                    //= https://www.rfc-editor.org/rfc/rfc9114#section-7.2.3
-                    //# Receiving a
-                    //# CANCEL_PUSH frame on a stream other than the control stream MUST be
-                    //# treated as a connection error of type H3_FRAME_UNEXPECTED.
+                        //= https://www.rfc-editor.org/rfc/rfc9114#section-7.2.3
+                        //# Receiving a
+                        //# CANCEL_PUSH frame on a stream other than the control stream MUST be
+                        //# treated as a connection error of type H3_FRAME_UNEXPECTED.
 
-                    //= https://www.rfc-editor.org/rfc/rfc9114#section-7.2.4
-                    //# If an endpoint receives a SETTINGS frame on a different
-                    //# stream, the endpoint MUST respond with a connection error of type
-                    //# H3_FRAME_UNEXPECTED.
+                        //= https://www.rfc-editor.org/rfc/rfc9114#section-7.2.4
+                        //# If an endpoint receives a SETTINGS frame on a different
+                        //# stream, the endpoint MUST respond with a connection error of type
+                        //# H3_FRAME_UNEXPECTED.
 
-                    //= https://www.rfc-editor.org/rfc/rfc9114#section-7.2.6
-                    //# A client MUST treat a GOAWAY frame on a stream other than
-                    //# the control stream as a connection error of type H3_FRAME_UNEXPECTED.
+                        //= https://www.rfc-editor.org/rfc/rfc9114#section-7.2.6
+                        //# A client MUST treat a GOAWAY frame on a stream other than
+                        //# the control stream as a connection error of type H3_FRAME_UNEXPECTED.
 
-                    //= https://www.rfc-editor.org/rfc/rfc9114#section-7.2.7
-                    //# The MAX_PUSH_ID frame is always sent on the control stream.  Receipt
-                    //# of a MAX_PUSH_ID frame on any other stream MUST be treated as a
-                    //# connection error of type H3_FRAME_UNEXPECTED.
-                    return Poll::Ready(Err(self.handle_connection_error_on_stream(
-                        InternalConnectionError::new(
-                            Code::H3_FRAME_UNEXPECTED,
-                            format!("unexpected frame: {:?}", other_frame),
-                        ),
-                    )));
+                        //= https://www.rfc-editor.org/rfc/rfc9114#section-7.2.7
+                        //# The MAX_PUSH_ID frame is always sent on the control stream.  Receipt
+                        //# of a MAX_PUSH_ID frame on any other stream MUST be treated as a
+                        //# connection error of type H3_FRAME_UNEXPECTED.
+                        return Poll::Ready(Err(self.handle_connection_error_on_stream(
+                            InternalConnectionError::new(
+                                Code::H3_FRAME_UNEXPECTED,
+                                format!("unexpected frame: {:?}", other_frame),
+                            ),
+                        )));
+                    }
                 }
             }
         };
@@ -1113,7 +1115,7 @@ where
                 Poll::Ready(Err(frame_stream_error)) => {
                     return Poll::Ready(Err(
                         self.handle_frame_stream_error_on_request_stream(frame_stream_error)
-                    ))
+                    ));
                 }
                 Poll::Ready(Ok(Some(trailing_frame))) => {
                     // Received a known frame after trailers -> fail.
@@ -1150,7 +1152,7 @@ where
                 return Poll::Ready(Err(StreamError::HeaderTooBig {
                     actual_size,
                     max_size: self.max_field_section_size,
-                }))
+                }));
             }
             Poll::Ready(Err(error)) => {
                 return Poll::Ready(Err(self.handle_connection_error_on_stream(
@@ -1158,7 +1160,7 @@ where
                         Code::QPACK_DECOMPRESSION_FAILED,
                         error.to_string(),
                     ),
-                )))
+                )));
             }
         };
 

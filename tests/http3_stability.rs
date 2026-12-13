@@ -1,8 +1,8 @@
 #![cfg(feature = "http3")]
 #![cfg(not(target_arch = "wasm32"))]
 
-use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
 use bytes::Bytes;
@@ -60,10 +60,9 @@ fn waiter_barrier(
             && record
                 .fields()
                 .contains(&("generation", expected_gen.as_str()))
+            && let Some(tx) = tx.lock().unwrap().take()
         {
-            if let Some(tx) = tx.lock().unwrap().take() {
-                let _ = tx.send(());
-            }
+            let _ = tx.send(());
         }
     });
     (logger, rx)
@@ -1386,10 +1385,10 @@ async fn goaway_recovery_without_precloning_preserves_custom_headers_and_reusabl
     let (pool_hit_tx, pool_hit_rx) = tokio::sync::oneshot::channel::<()>();
     let pool_hit_tx = Arc::new(std::sync::Mutex::new(Some(pool_hit_tx)));
     let logger = htrio::logging::fn_logger(htrio::logging::LogLevel::Trace, move |record| {
-        if record.event() == "h3_pool_hit" {
-            if let Some(tx) = pool_hit_tx.lock().unwrap().take() {
-                let _ = tx.send(());
-            }
+        if record.event() == "h3_pool_hit"
+            && let Some(tx) = pool_hit_tx.lock().unwrap().take()
+        {
+            let _ = tx.send(());
         }
     });
 

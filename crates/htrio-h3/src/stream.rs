@@ -11,7 +11,7 @@ use tokio::io::ReadBuf;
 
 use crate::{
     buf::BufList,
-    error::{internal_error::InternalConnectionError, Code},
+    error::{Code, internal_error::InternalConnectionError},
     frame::FrameStream,
     proto::{
         coding::Encode,
@@ -524,11 +524,12 @@ impl<S: RecvStream, B> RecvStream for BufRecvStream<S, B> {
             return Poll::Ready(Ok(Some(chunk)));
         }
 
-        if let Some(mut data) = ready!(self.stream.poll_data(cx))? {
-            Poll::Ready(Ok(Some(data.copy_to_bytes(data.remaining()))))
-        } else {
-            self.eos = true;
-            Poll::Ready(Ok(None))
+        match ready!(self.stream.poll_data(cx))? {
+            Some(mut data) => Poll::Ready(Ok(Some(data.copy_to_bytes(data.remaining())))),
+            _ => {
+                self.eos = true;
+                Poll::Ready(Ok(None))
+            }
         }
     }
 

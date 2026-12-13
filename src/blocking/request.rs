@@ -2,20 +2,20 @@ use std::convert::TryFrom;
 use std::fmt;
 use std::time::Duration;
 
-use http::{request::Parts, Request as HttpRequest, Version};
+use http::{Request as HttpRequest, Version, request::Parts};
 #[cfg(any(feature = "query", feature = "form", feature = "json"))]
 use serde::Serialize;
 #[cfg(feature = "json")]
 use serde_json;
 
+use super::Client;
 use super::body::{self, Body};
 #[cfg(feature = "multipart")]
 use super::multipart;
-use super::Client;
 #[cfg(any(feature = "multipart", feature = "form", feature = "json"))]
 use crate::header::CONTENT_TYPE;
 use crate::header::{HeaderMap, HeaderName, HeaderValue};
-use crate::{async_impl, Method, Url};
+use crate::{Method, Url, async_impl};
 
 /// A request which can be executed with `Client::execute()`.
 pub struct Request {
@@ -412,10 +412,10 @@ impl RequestBuilder {
                 error = Some(crate::error::builder(err));
             }
         }
-        if let Ok(ref mut req) = self.request {
-            if let Some("") = req.url().query() {
-                req.url_mut().set_query(None);
-            }
+        if let Ok(ref mut req) = self.request
+            && let Some("") = req.url().query()
+        {
+            req.url_mut().set_query(None);
         }
         if let Some(err) = error {
             self.request = Err(err);

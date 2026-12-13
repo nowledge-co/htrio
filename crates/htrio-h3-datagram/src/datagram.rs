@@ -1,6 +1,6 @@
 use bytes::Buf;
 use h3::{
-    error::{internal_error::InternalConnectionError, Code},
+    error::{Code, internal_error::InternalConnectionError},
     proto::varint::VarInt,
     quic::StreamId,
 };

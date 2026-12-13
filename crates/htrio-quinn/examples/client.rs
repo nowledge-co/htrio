@@ -11,7 +11,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use anyhow::{anyhow, Result};
+use anyhow::{Result, anyhow};
 use clap::Parser;
 use proto::crypto::rustls::QuicClientConfig;
 use rustls::pki_types::CertificateDer;
@@ -56,11 +56,12 @@ fn main() {
     .unwrap();
     let opt = Opt::parse();
     let code = {
-        if let Err(e) = run(opt) {
-            eprintln!("ERROR: {e}");
-            1
-        } else {
-            0
+        match run(opt) {
+            Err(e) => {
+                eprintln!("ERROR: {e}");
+                1
+            }
+            _ => 0,
         }
     };
     ::std::process::exit(code);

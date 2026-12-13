@@ -30,7 +30,7 @@ macro_rules! codes {
     (
         $(
             $(#[$docs:meta])*
-            ($num:expr, $name:ident);
+            ($num:expr_2021, $name:ident);
         )+
     ) => {
         impl Code {

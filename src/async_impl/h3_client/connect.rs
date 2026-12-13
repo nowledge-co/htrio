@@ -187,7 +187,10 @@ impl H3Connector {
     }
 
     fn origin_parts(origin: &Uri) -> (&str, u16) {
-        (origin.host().unwrap_or(""), origin.port_u16().unwrap_or(443))
+        (
+            origin.host().unwrap_or(""),
+            origin.port_u16().unwrap_or(443),
+        )
     }
 
     pub(super) async fn discover(
@@ -282,10 +285,10 @@ impl H3Connector {
         }
         let now = std::time::Instant::now();
         cache.retain(|_, entry| entry.expiry > now);
-        if cache.len() >= 256 {
-            if let Some(oldest) = cache.keys().next().cloned() {
-                cache.remove(&oldest);
-            }
+        if cache.len() >= 256
+            && let Some(oldest) = cache.keys().next().cloned()
+        {
+            cache.remove(&oldest);
         }
         let key = ServiceOriginKey {
             host: lookup.0.to_owned(),
@@ -388,10 +391,10 @@ impl H3Connector {
         if let Some(route) = routes.get(&key) {
             return Ok(route.clone());
         }
-        if routes.len() >= 256 {
-            if let Some(oldest) = routes.keys().next().cloned() {
-                routes.remove(&oldest);
-            }
+        if routes.len() >= 256
+            && let Some(oldest) = routes.keys().next().cloned()
+        {
+            routes.remove(&oldest);
         }
         let route = Arc::new(super::session::RouteState::new(
             &self.tls,
@@ -758,7 +761,8 @@ impl H3Connector {
                 let server_name = server_name.clone();
                 async move {
                     let result = async {
-                        let connecting = endpoint.connect_with(quic_config, address, &server_name)?;
+                        let connecting =
+                            endpoint.connect_with(quic_config, address, &server_name)?;
                         let (connection, early) = super::session::EarlyData::connect(
                             connecting,
                             route,
@@ -769,23 +773,22 @@ impl H3Connector {
                         Self::build_h3(&endpoint, connection, &config, early).await
                     }
                     .await;
-                    if let Err(ref error) = result {
-                        if logger.is_enabled(crate::logging::LogLevel::Debug, "htrio::h3::connect")
-                        {
-                            let peer = address.to_string();
-                            let reason = crate::logging::classify_error(error.as_ref());
-                            logger.emit(
-                                crate::logging::LogLevel::Debug,
-                                "htrio::h3::connect",
-                                "h3_candidate_failed",
-                                &[
-                                    ("server", server_name.as_str()),
-                                    ("peer", peer.as_str()),
-                                    ("reason", reason),
-                                ],
-                                format_args!("HTTP/3 candidate attempt failed"),
-                            );
-                        }
+                    if let Err(ref error) = result
+                        && logger.is_enabled(crate::logging::LogLevel::Debug, "htrio::h3::connect")
+                    {
+                        let peer = address.to_string();
+                        let reason = crate::logging::classify_error(error.as_ref());
+                        logger.emit(
+                            crate::logging::LogLevel::Debug,
+                            "htrio::h3::connect",
+                            "h3_candidate_failed",
+                            &[
+                                ("server", server_name.as_str()),
+                                ("peer", peer.as_str()),
+                                ("reason", reason),
+                            ],
+                            format_args!("HTTP/3 candidate attempt failed"),
+                        );
                     }
                     result
                 }
@@ -847,11 +850,11 @@ fn order_addresses(addrs: &[SocketAddr], last_peer: Option<SocketAddr>) -> Vec<S
         ordered.extend(first);
         ordered.extend(second);
     }
-    if let Some(last) = last_peer {
-        if let Some(pos) = ordered.iter().position(|addr| *addr == last) {
-            let preferred = ordered.remove(pos);
-            ordered.insert(0, preferred);
-        }
+    if let Some(last) = last_peer
+        && let Some(pos) = ordered.iter().position(|addr| *addr == last)
+    {
+        let preferred = ordered.remove(pos);
+        ordered.insert(0, preferred);
     }
     ordered
 }
@@ -903,12 +906,12 @@ where
             tokio::select! {
                 result = attempts.join_next() => result,
                 () = timer => {
-                    if let Some(target) = remaining.next() {
+                    match remaining.next() { Some(target) => {
                         attempts.spawn(start(target));
                         next_timer = remaining.peek().is_some().then(&mut next_stagger);
-                    } else {
+                    } _ => {
                         next_timer = None;
-                    }
+                    }}
                     continue;
                 }
             }
@@ -919,11 +922,14 @@ where
             Some(Ok(Ok(value))) => return Ok(value),
             Some(Ok(Err(error))) => {
                 last = error;
-                if let Some(target) = remaining.next() {
-                    attempts.spawn(start(target));
-                    next_timer = remaining.peek().is_some().then(&mut next_stagger);
-                } else {
-                    next_timer = None;
+                match remaining.next() {
+                    Some(target) => {
+                        attempts.spawn(start(target));
+                        next_timer = remaining.peek().is_some().then(&mut next_stagger);
+                    }
+                    _ => {
+                        next_timer = None;
+                    }
                 }
             }
             Some(Err(error)) => last = error.into(),
@@ -1005,12 +1011,16 @@ mod tests {
                 .unwrap();
         let mut hello = Vec::new();
         session.write_hs(&mut hello);
-        assert!(hello
-            .windows(b"public.test".len())
-            .any(|bytes| bytes == b"public.test"));
-        assert!(!hello
-            .windows(b"private-origin.test".len())
-            .any(|bytes| bytes == b"private-origin.test"));
+        assert!(
+            hello
+                .windows(b"public.test".len())
+                .any(|bytes| bytes == b"public.test")
+        );
+        assert!(
+            !hello
+                .windows(b"private-origin.test".len())
+                .any(|bytes| bytes == b"private-origin.test")
+        );
     }
 
     #[tokio::test]
@@ -1220,7 +1230,10 @@ mod tests {
         .await
         .expect("direct connect must advance immediately after refusal, not wait 30s stagger")
         .expect("second candidate should connect");
-        assert_eq!(established.connection.remote_address().port(), good_addr.port());
+        assert_eq!(
+            established.connection.remote_address().port(),
+            good_addr.port()
+        );
         assert_eq!(
             bad_hits.load(std::sync::atomic::Ordering::SeqCst),
             1,
@@ -1305,15 +1318,15 @@ mod tests {
                                     u16::from_be_bytes([buf[8], buf[9]]),
                                 ));
                                 let _ = relay.send_to(&buf[10..len], dst).await;
-                            } else if let Some(client) = client_peer {
-                                if let SocketAddr::V4(src) = from {
-                                    let mut packet = Vec::with_capacity(10 + len);
-                                    packet.extend_from_slice(&[0, 0, 0, 1]);
-                                    packet.extend_from_slice(&src.ip().octets());
-                                    packet.extend_from_slice(&src.port().to_be_bytes());
-                                    packet.extend_from_slice(&buf[..len]);
-                                    let _ = relay.send_to(&packet, client).await;
-                                }
+                            } else if let Some(client) = client_peer
+                                && let SocketAddr::V4(src) = from
+                            {
+                                let mut packet = Vec::with_capacity(10 + len);
+                                packet.extend_from_slice(&[0, 0, 0, 1]);
+                                packet.extend_from_slice(&src.ip().octets());
+                                packet.extend_from_slice(&src.port().to_be_bytes());
+                                packet.extend_from_slice(&buf[..len]);
+                                let _ = relay.send_to(&packet, client).await;
                             }
                         }
                     });
@@ -1349,7 +1362,10 @@ mod tests {
         .await
         .expect("SOCKS connect must advance immediately after refusal, not wait 30s stagger")
         .expect("second candidate should connect through SOCKS");
-        assert_eq!(established.connection.remote_address().port(), good_addr.port());
+        assert_eq!(
+            established.connection.remote_address().port(),
+            good_addr.port()
+        );
         assert_eq!(
             bad_hits.load(std::sync::atomic::Ordering::SeqCst),
             1,

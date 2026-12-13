@@ -19,19 +19,19 @@ use rustls::crypto::aws_lc_rs::default_provider;
 #[cfg(feature = "rustls-ring")]
 use rustls::crypto::ring::default_provider;
 use rustls::{
+    AlertDescription, RootCertStore,
     pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer},
     server::WebPkiClientVerifier,
-    AlertDescription, RootCertStore,
 };
 use tracing::info;
 
 use super::*;
 use crate::{
+    Duration, Instant,
     cid_generator::{ConnectionIdGenerator, RandomConnectionIdGenerator},
     crypto::rustls::QuicServerConfig,
     frame::FrameStruct,
     transport_parameters::TransportParameters,
-    Duration, Instant,
 };
 mod util;
 use util::*;
@@ -72,10 +72,11 @@ fn pending_incoming_survives_server_config_change() {
 
         pair.server.set_server_config(replacement);
         // Retransmitted Initials must still be buffered after the configuration changes.
-        assert!(pair
-            .server
-            .handle(received, pair.client.addr, None, ecn, data, &mut response)
-            .is_none());
+        assert!(
+            pair.server
+                .handle(received, pair.client.addr, None, ecn, data, &mut response)
+                .is_none()
+        );
         let server_ch = pair.server.try_accept(incoming, pair.time).unwrap();
         pair.drive();
         for (endpoint, ch) in [(&mut pair.client, client_ch), (&mut pair.server, server_ch)] {
@@ -1633,10 +1634,10 @@ fn idle_timeout() {
     while !pair.client_conn_mut(client_ch).is_closed()
         || !pair.server_conn_mut(server_ch).is_closed()
     {
-        if !pair.step() {
-            if let Some(t) = min_opt(pair.client.next_wakeup(), pair.server.next_wakeup()) {
-                pair.time = t;
-            }
+        if !pair.step()
+            && let Some(t) = min_opt(pair.client.next_wakeup(), pair.server.next_wakeup())
+        {
+            pair.time = t;
         }
         pair.client.inbound.clear(); // Simulate total S->C packet loss
     }
@@ -2339,10 +2340,10 @@ fn keep_alive() {
     // Run a good while longer than the idle timeout
     let end = pair.time + Duration::from_millis(20 * IDLE_TIMEOUT);
     while pair.time < end {
-        if !pair.step() {
-            if let Some(time) = min_opt(pair.client.next_wakeup(), pair.server.next_wakeup()) {
-                pair.time = time;
-            }
+        if !pair.step()
+            && let Some(time) = min_opt(pair.client.next_wakeup(), pair.server.next_wakeup())
+        {
+            pair.time = time;
         }
         assert!(!pair.client_conn_mut(client_ch).is_closed());
         assert!(!pair.server_conn_mut(server_ch).is_closed());
@@ -2376,8 +2377,8 @@ fn cid_rotation() {
     let mut stop = pair.time;
     let end = pair.time + 5 * CID_TIMEOUT;
 
-    use crate::cid_queue::CidQueue;
     use crate::LOC_CID_COUNT;
+    use crate::cid_queue::CidQueue;
     let mut active_cid_num = CidQueue::LEN as u64 + 1;
     active_cid_num = active_cid_num.min(LOC_CID_COUNT);
     let mut left_bound = 0;
@@ -2387,10 +2388,10 @@ fn cid_rotation() {
         stop += CID_TIMEOUT;
         // Run a while until PushNewCID timer fires
         while pair.time < stop {
-            if !pair.step() {
-                if let Some(time) = min_opt(pair.client.next_wakeup(), pair.server.next_wakeup()) {
-                    pair.time = time;
-                }
+            if !pair.step()
+                && let Some(time) = min_opt(pair.client.next_wakeup(), pair.server.next_wakeup())
+            {
+                pair.time = time;
             }
         }
         info!(
@@ -2424,8 +2425,8 @@ fn cid_retirement() {
     assert!(!pair.server_conn_mut(server_ch).is_closed());
     assert_matches!(pair.client_conn_mut(client_ch).active_rem_cid_seq(), 1);
 
-    use crate::cid_queue::CidQueue;
     use crate::LOC_CID_COUNT;
+    use crate::cid_queue::CidQueue;
     let mut active_cid_num = CidQueue::LEN as u64;
     active_cid_num = active_cid_num.min(LOC_CID_COUNT);
 
@@ -3603,12 +3604,15 @@ fn single_ack_eliciting_packet_triggers_ack_after_delay() {
         .collect::<Result<Vec<_>, _>>()
         .unwrap();
     assert_eq!(frames.len(), 1);
-    if let Frame::Ack(ack) = frames.remove(0) {
-        let ack_delay_exp = TransportParameters::default().ack_delay_exponent;
-        let delay = ack.delay << ack_delay_exp.into_inner();
-        assert_eq!(delay, default_max_ack_delay_ms * 1_000);
-    } else {
-        panic!("Expected ACK frame");
+    match frames.remove(0) {
+        Frame::Ack(ack) => {
+            let ack_delay_exp = TransportParameters::default().ack_delay_exponent;
+            let delay = ack.delay << ack_delay_exp.into_inner();
+            assert_eq!(delay, default_max_ack_delay_ms * 1_000);
+        }
+        _ => {
+            panic!("Expected ACK frame");
+        }
     }
 
     // Sanity check: no loss probe was sent, because the delayed ACK was received on time
@@ -4703,8 +4707,10 @@ fn path_changes_unblock_oversized_datagrams() {
             pair.server_datagrams(server_ch).send_buffer_space(),
             empty_space
         );
-        assert!(iter::from_fn(|| pair.server_conn_mut(server_ch).poll())
-            .any(|event| matches!(event, Event::DatagramsUnblocked)));
+        assert!(
+            iter::from_fn(|| pair.server_conn_mut(server_ch).poll())
+                .any(|event| matches!(event, Event::DatagramsUnblocked))
+        );
 
         let small = Bytes::from_static(b"small");
         pair.server_datagrams(server_ch)

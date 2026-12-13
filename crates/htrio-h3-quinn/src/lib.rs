@@ -14,9 +14,8 @@ use std::{
 use bytes::{Buf, Bytes};
 
 use futures::{
-    ready,
+    Stream, StreamExt, ready,
     stream::{self},
-    Stream, StreamExt,
 };
 
 use quinn::ReadError;
@@ -512,9 +511,10 @@ where
                 }
             }
 
-            let written = ready!(self
-                .stream
-                .poll_write_chunks(cx, &mut self.pending_chunks[..self.pending_len]))
+            let written = ready!(
+                self.stream
+                    .poll_write_chunks(cx, &mut self.pending_chunks[..self.pending_len])
+            )
             .map_err(convert_write_error_to_stream_error)?;
 
             if written.chunks == self.pending_len {

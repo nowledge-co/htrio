@@ -13,7 +13,7 @@ use crate::client::SendRequest;
 use crate::error::{Code, ConnectionError, LocalError, StreamError};
 use crate::quic::ConnectionErrorIncoming;
 use crate::tests::get_stream_blocking;
-use crate::{client, server, ConnectionState};
+use crate::{ConnectionState, client, server};
 use crate::{
     proto::{
         coding::Encode as _,
@@ -26,7 +26,7 @@ use crate::{
 };
 
 use super::h3_quinn;
-use super::{init_tracing, Pair};
+use super::{Pair, init_tracing};
 
 #[tokio::test]
 async fn priority_updates_reach_the_peer_control_stream() {
@@ -56,15 +56,21 @@ async fn priority_updates_reach_the_peer_control_stream() {
             .unwrap();
         assert_eq!(first.priority_handle().stream_id(), 0);
         assert_eq!(second.priority_handle().stream_id(), 4);
-        assert!(first
-            .priority_handle()
-            .update(crate::priority::Priority::new(2, true).unwrap()));
-        assert!(first
-            .priority_handle()
-            .update(crate::priority::Priority::new(0, false).unwrap()));
-        assert!(second
-            .priority_handle()
-            .update(crate::priority::Priority::new(7, true).unwrap()));
+        assert!(
+            first
+                .priority_handle()
+                .update(crate::priority::Priority::new(2, true).unwrap())
+        );
+        assert!(
+            first
+                .priority_handle()
+                .update(crate::priority::Priority::new(0, false).unwrap())
+        );
+        assert!(
+            second
+                .priority_handle()
+                .update(crate::priority::Priority::new(7, true).unwrap())
+        );
 
         tokio::select! {
             result = received => result.expect("peer must observe priority updates"),

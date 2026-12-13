@@ -187,14 +187,16 @@ async fn switching_protocols_is_forbidden() {
         let _ = stream.finish().await;
     })
     .await;
-    assert!(server
-        .client_builder()
-        .build()
-        .unwrap()
-        .get(server.url("/"))
-        .send()
-        .await
-        .is_err());
+    assert!(
+        server
+            .client_builder()
+            .build()
+            .unwrap()
+            .get(server.url("/"))
+            .send()
+            .await
+            .is_err()
+    );
 }
 
 #[tokio::test]
@@ -507,12 +509,14 @@ async fn preconnect_rebind_and_network_change_preserve_protocol_boundaries() {
     assert_eq!(client.http3_pool_stats().available, 1);
     let response = client.get(server.url("/first")).send().await.unwrap();
     assert_eq!(response.remote_addr(), Some(server.address));
-    assert!(response
-        .extensions()
-        .get::<htrio::tls::TlsInfo>()
-        .unwrap()
-        .peer_certificate()
-        .is_some());
+    assert!(
+        response
+            .extensions()
+            .get::<htrio::tls::TlsInfo>()
+            .unwrap()
+            .peer_certificate()
+            .is_some()
+    );
     let info = response
         .extensions()
         .get::<htrio::http3::ConnectionInfo>()
@@ -539,11 +543,13 @@ async fn preconnect_rebind_and_network_change_preserve_protocol_boundaries() {
     .unwrap()
     .unwrap();
     let response = client.get(server.url("/migrated")).send().await.unwrap();
-    assert!(response
-        .extensions()
-        .get::<htrio::http3::ConnectionInfo>()
-        .unwrap()
-        .is_reused());
+    assert!(
+        response
+            .extensions()
+            .get::<htrio::http3::ConnectionInfo>()
+            .unwrap()
+            .is_reused()
+    );
     assert_eq!(
         response
             .extensions()
@@ -1215,11 +1221,13 @@ async fn too_early_status_retries_once_after_a_confirmed_handshake() {
             .recovery,
         Some(htrio::http3::RecoveryReason::EarlyDataRejected)
     );
-    assert!(!response
-        .extensions()
-        .get::<htrio::http3::ConnectionInfo>()
-        .unwrap()
-        .used_early_data());
+    assert!(
+        !response
+            .extensions()
+            .get::<htrio::http3::ConnectionInfo>()
+            .unwrap()
+            .used_early_data()
+    );
     response.bytes().await.unwrap();
     assert_eq!(*observed.lock().unwrap(), [false, true, false]);
 }

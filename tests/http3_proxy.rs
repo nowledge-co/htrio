@@ -10,7 +10,7 @@ mod local_tls;
 #[path = "support/socks_proxy.rs"]
 mod socks_proxy;
 
-use local_tls::{advertise, LocalServer};
+use local_tls::{LocalServer, advertise};
 use socks_proxy::SocksProxy;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -104,12 +104,14 @@ async fn automatic_upgrade_and_streaming_requests_use_udp_associate() {
     assert_eq!(response.version(), htrio::Version::HTTP_3);
     assert_eq!(response.text().await.unwrap(), "streamed through UDP");
     assert_eq!(proxy.associations.load(Ordering::SeqCst), 1);
-    assert!(!server
-        .requests()
-        .last()
-        .unwrap()
-        .headers()
-        .contains_key("proxy-authorization"));
+    assert!(
+        !server
+            .requests()
+            .last()
+            .unwrap()
+            .headers()
+            .contains_key("proxy-authorization")
+    );
 }
 
 #[tokio::test]
@@ -138,12 +140,14 @@ async fn rejected_udp_falls_back_through_the_same_socks_proxy() {
     assert_eq!(response.version(), htrio::Version::HTTP_2);
     assert_eq!(response.text().await.unwrap(), "once");
     assert_eq!(proxy.associations.load(Ordering::SeqCst), 0);
-    assert!(proxy
-        .destinations
-        .lock()
-        .unwrap()
-        .iter()
-        .any(|destination| destination.port == server.addr.port()));
+    assert!(
+        proxy
+            .destinations
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|destination| destination.port == server.addr.port())
+    );
     assert_eq!(server.requests().len(), 2);
 }
 
@@ -268,10 +272,12 @@ async fn ipv6_targets_work_through_ipv4_socks_relays() {
         .unwrap();
     assert_eq!(response.version(), htrio::Version::HTTP_3);
     assert_eq!(response.text().await.unwrap(), "ipv6 over ipv4 proxy");
-    assert!(proxy
-        .destinations
-        .lock()
-        .unwrap()
-        .iter()
-        .any(|destination| destination.host == "::1"));
+    assert!(
+        proxy
+            .destinations
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|destination| destination.host == "::1")
+    );
 }

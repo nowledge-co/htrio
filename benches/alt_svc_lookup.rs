@@ -179,8 +179,16 @@ fn main() {
         times.sort_by(f64::total_cmp);
         println!(
             "{{\"case\":\"{}\",\"origins\":{},\"alternatives\":{},\"threads\":{},\"iterations_per_thread\":{},\"samples\":{},\"median_ns_per_lookup\":{:.2},\"min_ns_per_lookup\":{:.2},\"max_ns_per_lookup\":{:.2},\"ns_per_lookup_samples\":{:?}}}",
-            case.name, case.origins, case.alternatives, case.threads, iterations,
-            samples, times[samples / 2], times[0], times[samples - 1], times
+            case.name,
+            case.origins,
+            case.alternatives,
+            case.threads,
+            iterations,
+            samples,
+            times[samples / 2],
+            times[0],
+            times[samples - 1],
+            times
         );
     }
 }

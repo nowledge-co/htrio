@@ -117,7 +117,7 @@ impl DynResolver {
     pub(crate) async fn http_resolve(
         &self,
         target: &http::Uri,
-    ) -> Result<impl Iterator<Item = std::net::SocketAddr>, BoxError> {
+    ) -> Result<impl Iterator<Item = std::net::SocketAddr> + use<>, BoxError> {
         let host = target.host().ok_or("missing host")?;
         let port = target
             .port_u16()

@@ -269,7 +269,7 @@ fn timeout_layer_blocking_client() {
 #[test]
 fn concurrency_layer_blocking_client_timeout() {
     use std::sync::atomic::{AtomicUsize, Ordering};
-    use std::sync::{mpsc, Arc};
+    use std::sync::{Arc, mpsc};
 
     struct GatedResolver {
         address: std::net::SocketAddr,

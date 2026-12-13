@@ -15,9 +15,9 @@ use std::time::Duration;
 use tokio::sync::{oneshot, watch};
 use tokio::time::Instant;
 
+use crate::Body;
 use crate::async_impl::body::ResponseBody;
 use crate::error::{BoxError, Error, Kind};
-use crate::Body;
 use bytes::Buf;
 use h3::client::SendRequest;
 use h3_quinn::OpenStreams;
@@ -127,10 +127,10 @@ impl ConnectingLock {
         }) = self.0.take()
         {
             let mut pool = pool.lock().unwrap_or_else(|e| e.into_inner());
-            if pool.generation == generation {
-                if let Some(notifier) = pool.connecting.remove(&key) {
-                    let _ = notifier.send(ConnectingOutcome::Failed);
-                }
+            if pool.generation == generation
+                && let Some(notifier) = pool.connecting.remove(&key)
+            {
+                let _ = notifier.send(ConnectingOutcome::Failed);
             }
         }
     }
@@ -232,15 +232,15 @@ impl Pool {
             return None;
         }
 
-        if let Some(duration) = timeout {
-            if Instant::now().saturating_duration_since(conn.idle_timeout) > duration {
-                trace!("pooled connection expired");
-                inner.idle_conns.remove(key);
-                if inner.idle_conns.len() > 16 {
-                    inner.prune_invalid();
-                }
-                return None;
+        if let Some(duration) = timeout
+            && Instant::now().saturating_duration_since(conn.idle_timeout) > duration
+        {
+            trace!("pooled connection expired");
+            inner.idle_conns.remove(key);
+            if inner.idle_conns.len() > 16 {
+                inner.prune_invalid();
             }
+            return None;
         }
 
         Some(conn.pool())
@@ -387,15 +387,13 @@ impl Pool {
             unreachable!("there should be one connecting lock at a time");
         };
         // Send the client to all our awaiters
-        let pool_client = if let Err(watch::error::SendError(ConnectingOutcome::Connected(
-            unsent_client,
-        ))) = notifier.send(ConnectingOutcome::Connected(client.clone()))
-        {
-            // If there are no awaiters, the client is returned to us. As a
-            // micro optimisation, let's reuse it and avoid cloning.
-            unsent_client
-        } else {
-            client.clone()
+        let pool_client = match notifier.send(ConnectingOutcome::Connected(client.clone())) {
+            Err(watch::error::SendError(ConnectingOutcome::Connected(unsent_client))) => {
+                // If there are no awaiters, the client is returned to us. As a
+                // micro optimisation, let's reuse it and avoid cloning.
+                unsent_client
+            }
+            _ => client.clone(),
         };
 
         let conn = PoolConnection::new(pool_client, closed);
@@ -428,15 +426,14 @@ impl PoolInner {
         self.prune_invalid();
         // Bound idle origins as well as the alternative service cache. Active
         // streams own their sender independently and survive idle eviction.
-        if self.idle_conns.len() >= 256 {
-            if let Some(oldest) = self
+        if self.idle_conns.len() >= 256
+            && let Some(oldest) = self
                 .idle_conns
                 .iter()
                 .min_by_key(|(_, connection)| connection.idle_timeout)
                 .map(|(key, _)| key.clone())
-            {
-                self.idle_conns.remove(&oldest);
-            }
+        {
+            self.idle_conns.remove(&oldest);
         }
         if self.idle_conns.contains_key(&key) {
             trace!("connection already exists for key {key:?}");
@@ -532,13 +529,12 @@ impl PoolClient {
             *request = replay;
             return Err(super::session::EarlyDataRejected.into());
         }
-        if let Ok(response) = result.as_mut() {
-            if let Some(info) = response
+        if let Ok(response) = result.as_mut()
+            && let Some(info) = response
                 .extensions_mut()
                 .get_mut::<crate::http3::ConnectionInfo>()
-            {
-                info.early_data_used = early;
-            }
+        {
+            info.early_data_used = early;
         }
         result
     }
@@ -570,13 +566,13 @@ impl PoolClient {
             Ok(stream) => stream,
             Err(err) => {
                 let (returned, error) = *err;
-                if error.is_request_not_sent() {
-                    if let Some(wire) = returned {
-                        // This error is raised before opening a stream or consuming the
-                        // source body. Return ownership for a bounded reconnect attempt.
-                        let (head, ()) = wire.into_parts();
-                        *request = Some(Request::from_parts(head, req_body));
-                    }
+                if error.is_request_not_sent()
+                    && let Some(wire) = returned
+                {
+                    // This error is raised before opening a stream or consuming the
+                    // source body. Return ownership for a bounded reconnect attempt.
+                    let (head, ()) = wire.into_parts();
+                    *request = Some(Request::from_parts(head, req_body));
                 }
                 return Err(error.into());
             }
@@ -711,16 +707,14 @@ impl PoolClient {
         info.reused = reused;
         response.extensions_mut().insert(info);
         response.extensions_mut().insert(priority);
-        if self.info.tls_info {
-            if let Some(identity) = self.info.connection.peer_identity() {
-                if let Ok(chain) =
-                    identity.downcast::<Vec<rustls::pki_types::CertificateDer<'static>>>()
-                {
-                    response.extensions_mut().insert(crate::tls::TlsInfo {
-                        peer_certificate: chain.first().map(|certificate| certificate.to_vec()),
-                    });
-                }
-            }
+        if self.info.tls_info
+            && let Some(identity) = self.info.connection.peer_identity()
+            && let Ok(chain) =
+                identity.downcast::<Vec<rustls::pki_types::CertificateDer<'static>>>()
+        {
+            response.extensions_mut().insert(crate::tls::TlsInfo {
+                peer_certificate: chain.first().map(|certificate| certificate.to_vec()),
+            });
         }
         let no_body = head_request || matches!(response.status().as_u16(), 204 | 205 | 304);
         let declared = content_length(response.headers())?;
@@ -786,20 +780,20 @@ impl Drop for SendGuard {
 }
 
 async fn finish_empty_send(mut send: SendGuard) -> Result<(), BoxError> {
-    if let Err(error) = send.stream.finish().await {
-        if !is_stop_sending(&error) {
-            return Err(error.into());
-        }
+    if let Err(error) = send.stream.finish().await
+        && !is_stop_sending(&error)
+    {
+        return Err(error.into());
     }
     send.finished = true;
     Ok(())
 }
 
 async fn finish_pending_send(mut send: SendGuard) -> Result<(), BoxError> {
-    if let Err(error) = send.stream.flush_and_finish().await {
-        if !is_stop_sending(&error) {
-            return Err(error.into());
-        }
+    if let Err(error) = send.stream.flush_and_finish().await
+        && !is_stop_sending(&error)
+    {
+        return Err(error.into());
     }
     send.finished = true;
     Ok(())
@@ -860,10 +854,10 @@ async fn send_body(mut send: SendGuard, body: Body, expected: Option<u64>) -> Re
     if let Some(trailers) = trailers {
         send.stream.send_trailers(trailers).await?;
     }
-    if let Err(error) = send.stream.finish().await {
-        if !is_stop_sending(&error) {
-            return Err(error.into());
-        }
+    if let Err(error) = send.stream.finish().await
+        && !is_stop_sending(&error)
+    {
+        return Err(error.into());
     }
     send.finished = true;
     Ok(())
@@ -1138,7 +1132,10 @@ mod tests {
             panic!("second attempt must wait");
         };
         lock.fail();
-        assert!(matches!(waiter.receive().await, ConnectingWaitResult::Failed));
+        assert!(matches!(
+            waiter.receive().await,
+            ConnectingWaitResult::Failed
+        ));
 
         // Dropping the lock (caller cancelled) reports Cancelled so a waiter can retry.
         let Connecting::Acquired(lock) = pool.connecting(&key) else {

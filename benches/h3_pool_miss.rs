@@ -5,8 +5,8 @@ mod local_tls;
 
 use std::hint::black_box;
 use std::net::SocketAddr;
-use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Instant;
 
 use htrio::dns::{Addrs, Name, Resolve, Resolving};
@@ -85,8 +85,14 @@ impl Case {
         times.sort_by(f64::total_cmp);
         println!(
             "{{\"case\":\"{}\",\"origins\":{},\"coalescing\":{},\"hit\":{},\"iterations\":{},\"samples\":{},\"median_ns_per_prepare\":{:.2},\"ns_per_prepare_samples\":{:?}}}",
-            self.name, self.origins, self.coalescing, self.hit, iterations,
-            samples, times[samples / 2], times
+            self.name,
+            self.origins,
+            self.coalescing,
+            self.hit,
+            iterations,
+            samples,
+            times[samples / 2],
+            times
         );
     }
 }

@@ -1,7 +1,7 @@
 use super::{
+    Decoded, DecoderError, EncoderError, HeaderField,
     decoder::{self, Decoder},
     encoder::Encoder,
-    Decoded, DecoderError, EncoderError, HeaderField,
 };
 use bytes::{Buf, Bytes, BytesMut};
 use std::collections::HashMap;
@@ -263,9 +263,11 @@ mod tests {
                 )
                 .unwrap();
             let encoded = block.freeze();
-            assert!(decoder
-                .poll_decode(id, &encoded, 4096, &mut cx)
-                .is_pending());
+            assert!(
+                decoder
+                    .poll_decode(id, &encoded, 4096, &mut cx)
+                    .is_pending()
+            );
             let wire = encoder.take_wire(true);
             let mut input = BytesMut::new();
             for chunk in wire.chunks(3) {
@@ -351,9 +353,11 @@ mod tests {
         decoder.encoder_recv(&mut wire).unwrap();
         let waker = noop_waker();
         let mut cx = Context::from_waker(&waker);
-        assert!(decoder
-            .poll_decode(4, &block.freeze(), 4096, &mut cx)
-            .is_ready());
+        assert!(
+            decoder
+                .poll_decode(4, &block.freeze(), 4096, &mut cx)
+                .is_ready()
+        );
         let mut ack = BytesMut::from(decoder.take_wire(false).as_ref());
         encoder.decoder_recv(&mut ack).unwrap();
         for index in 0..1024 {

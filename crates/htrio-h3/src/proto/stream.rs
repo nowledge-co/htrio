@@ -16,7 +16,7 @@ use super::{
 pub struct StreamType(u64);
 
 macro_rules! stream_types {
-    {$($name:ident = $val:expr,)*} => {
+    {$($name:ident = $val:expr_2021,)*} => {
         impl StreamType {
             $(pub const $name: StreamType = StreamType($val);)*
         }
@@ -131,11 +131,7 @@ impl StreamId {
 
     /// Which directions data flows in
     fn dir(self) -> Dir {
-        if self.0 & 0x2 == 0 {
-            Dir::Bi
-        } else {
-            Dir::Uni
-        }
+        if self.0 & 0x2 == 0 { Dir::Bi } else { Dir::Uni }
     }
 
     #[allow(missing_docs)]

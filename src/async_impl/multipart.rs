@@ -15,7 +15,7 @@ use percent_encoding::{self, AsciiSet, NON_ALPHANUMERIC};
 use tokio::fs::File;
 
 use futures_core::Stream;
-use futures_util::{future, stream, StreamExt};
+use futures_util::{StreamExt, future, stream};
 use http_body_util::BodyExt;
 
 use super::Body;
@@ -182,7 +182,7 @@ impl Form {
         &mut self,
         name: T,
         part: Part,
-    ) -> impl Stream<Item = Result<Bytes, crate::Error>>
+    ) -> impl Stream<Item = Result<Bytes, crate::Error>> + use<T>
     where
         T: Into<Cow<'static, str>>,
     {
@@ -602,8 +602,8 @@ fn gen_boundary() -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use futures_util::stream;
     use futures_util::TryStreamExt;
+    use futures_util::stream;
     use std::future;
     use tokio::{self, runtime};
 

@@ -17,7 +17,7 @@ use super::client::KeepCoreThreadAlive;
 use super::wait;
 #[cfg(feature = "cookies")]
 use crate::cookie;
-use crate::{async_impl, StatusCode, Url, Version};
+use crate::{StatusCode, Url, Version, async_impl};
 
 /// A Response to a submitted `Request`.
 pub struct Response {

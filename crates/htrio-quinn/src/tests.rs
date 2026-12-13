@@ -10,11 +10,11 @@ use std::{
     future::Future,
     io::{self, IoSliceMut},
     net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, UdpSocket},
-    pin::{pin, Pin},
+    pin::{Pin, pin},
     str,
     sync::{
-        atomic::{AtomicUsize, Ordering},
         Arc,
+        atomic::{AtomicUsize, Ordering},
     },
     task::{Context, Poll, RawWaker, RawWakerVTable, Waker},
 };
@@ -22,11 +22,11 @@ use std::{
 use crate::runtime::TokioRuntime;
 use crate::{Duration, Instant};
 use bytes::Bytes;
-use proto::{crypto::rustls::QuicClientConfig, RandomConnectionIdGenerator};
-use rand::{rngs::StdRng, Rng, SeedableRng};
+use proto::{RandomConnectionIdGenerator, crypto::rustls::QuicClientConfig};
+use rand::{Rng, SeedableRng, rngs::StdRng};
 use rustls::{
-    pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer},
     RootCertStore,
+    pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer},
 };
 use tokio::time::{sleep, timeout};
 use tokio::{
@@ -1185,24 +1185,32 @@ static VTABLE: RawWakerVTable =
     RawWakerVTable::new(clone_waker, wake_waker, wake_by_ref_waker, drop_waker);
 
 unsafe fn clone_waker(data: *const ()) -> RawWaker {
-    let arc = Arc::<WakeCounter>::from_raw(data as *const WakeCounter);
-    let cloned = arc.clone();
-    std::mem::forget(arc);
-    raw_waker(cloned)
+    unsafe {
+        let arc = Arc::<WakeCounter>::from_raw(data as *const WakeCounter);
+        let cloned = arc.clone();
+        std::mem::forget(arc);
+        raw_waker(cloned)
+    }
 }
 
 unsafe fn wake_waker(data: *const ()) {
-    let arc = Arc::<WakeCounter>::from_raw(data as *const WakeCounter);
-    arc.wakes.fetch_add(1, Ordering::SeqCst);
-    // arc drops here
+    unsafe {
+        let arc = Arc::<WakeCounter>::from_raw(data as *const WakeCounter);
+        arc.wakes.fetch_add(1, Ordering::SeqCst);
+        // arc drops here
+    }
 }
 
 unsafe fn wake_by_ref_waker(data: *const ()) {
-    let arc = Arc::<WakeCounter>::from_raw(data as *const WakeCounter);
-    arc.wakes.fetch_add(1, Ordering::SeqCst);
-    std::mem::forget(arc);
+    unsafe {
+        let arc = Arc::<WakeCounter>::from_raw(data as *const WakeCounter);
+        arc.wakes.fetch_add(1, Ordering::SeqCst);
+        std::mem::forget(arc);
+    }
 }
 
 unsafe fn drop_waker(data: *const ()) {
-    drop(Arc::<WakeCounter>::from_raw(data as *const WakeCounter));
+    unsafe {
+        drop(Arc::<WakeCounter>::from_raw(data as *const WakeCounter));
+    }
 }

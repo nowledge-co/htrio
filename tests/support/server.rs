@@ -131,11 +131,10 @@ where
 
                     // try to drain
                     while let Some(result) = tasks.join_next().await {
-                        if let Err(e) = result {
-                            if e.is_panic() {
+                        if let Err(e) = result
+                            && e.is_panic() {
                                 std::panic::resume_unwind(e.into_panic());
                             }
-                        }
                     }
                     let _ = panic_tx.send(());
                 });

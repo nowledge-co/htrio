@@ -187,7 +187,7 @@ impl StaticTable {
 }
 
 macro_rules! decl_fields {
-    [ $( ($key:expr, $value:expr) ),* ] => {
+    [ $( ($key:expr_2021, $value:expr_2021) ),* ] => {
         [
             $(
             HeaderField {

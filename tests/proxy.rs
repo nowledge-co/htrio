@@ -28,10 +28,13 @@ impl ProxyEnvGuard {
             .map(|key| (key, env::var_os(key)))
             .collect();
         for key in keys {
-            if matches!(key, "HTTP_PROXY" | "http_proxy") {
-                env::set_var(key, &proxy);
-            } else {
-                env::remove_var(key);
+            // SAFETY: Callers hold `HTTP_PROXY_ENV_MUTEX` to serialize env mutations.
+            unsafe {
+                if matches!(key, "HTTP_PROXY" | "http_proxy") {
+                    env::set_var(key, &proxy);
+                } else {
+                    env::remove_var(key);
+                }
             }
         }
         Self(saved)
@@ -41,9 +44,12 @@ impl ProxyEnvGuard {
 impl Drop for ProxyEnvGuard {
     fn drop(&mut self) {
         for (key, value) in &self.0 {
-            match value {
-                Some(value) => env::set_var(key, value),
-                None => env::remove_var(key),
+            // SAFETY: Callers hold `HTTP_PROXY_ENV_MUTEX` for the lifetime of this guard.
+            unsafe {
+                match value {
+                    Some(value) => env::set_var(key, value),
+                    None => env::remove_var(key),
+                }
             }
         }
     }
@@ -290,9 +296,10 @@ async fn tunnel_detects_auth_required() {
     let server = server::http(move |req| {
         assert_eq!(req.method(), "CONNECT");
         assert_eq!(req.uri(), "hyper.rs.local:443");
-        assert!(!req
-            .headers()
-            .contains_key(http::header::PROXY_AUTHORIZATION));
+        assert!(
+            !req.headers()
+                .contains_key(http::header::PROXY_AUTHORIZATION)
+        );
 
         async {
             let mut res = http::Response::default();

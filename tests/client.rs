@@ -19,28 +19,36 @@ async fn auto_headers() {
         assert_eq!(req.headers()["accept"], "*/*");
         assert_eq!(req.headers().get("user-agent"), None);
         if cfg!(feature = "gzip") {
-            assert!(req.headers()["accept-encoding"]
-                .to_str()
-                .unwrap()
-                .contains("gzip"));
+            assert!(
+                req.headers()["accept-encoding"]
+                    .to_str()
+                    .unwrap()
+                    .contains("gzip")
+            );
         }
         if cfg!(feature = "brotli") {
-            assert!(req.headers()["accept-encoding"]
-                .to_str()
-                .unwrap()
-                .contains("br"));
+            assert!(
+                req.headers()["accept-encoding"]
+                    .to_str()
+                    .unwrap()
+                    .contains("br")
+            );
         }
         if cfg!(feature = "zstd") {
-            assert!(req.headers()["accept-encoding"]
-                .to_str()
-                .unwrap()
-                .contains("zstd"));
+            assert!(
+                req.headers()["accept-encoding"]
+                    .to_str()
+                    .unwrap()
+                    .contains("zstd")
+            );
         }
         if cfg!(feature = "deflate") {
-            assert!(req.headers()["accept-encoding"]
-                .to_str()
-                .unwrap()
-                .contains("deflate"));
+            assert!(
+                req.headers()["accept-encoding"]
+                    .to_str()
+                    .unwrap()
+                    .contains("deflate")
+            );
         }
 
         http::Response::default()
@@ -114,7 +122,7 @@ async fn response_text() {
     let client = Client::new();
 
     let res = client
-        .get(&format!("http://{}/text", server.addr()))
+        .get(format!("http://{}/text", server.addr()))
         .send()
         .await
         .expect("Failed to get");
@@ -132,7 +140,7 @@ async fn response_bytes() {
     let client = Client::new();
 
     let res = client
-        .get(&format!("http://{}/bytes", server.addr()))
+        .get(format!("http://{}/bytes", server.addr()))
         .send()
         .await
         .expect("Failed to get");
@@ -151,7 +159,7 @@ async fn response_json() {
     let client = Client::new();
 
     let res = client
-        .get(&format!("http://{}/json", server.addr()))
+        .get(format!("http://{}/json", server.addr()))
         .send()
         .await
         .expect("Failed to get");
@@ -188,7 +196,7 @@ async fn body_pipe_response() {
     let client = Client::new();
 
     let res1 = client
-        .get(&format!("http://{}/get", server.addr()))
+        .get(format!("http://{}/get", server.addr()))
         .send()
         .await
         .expect("get1");
@@ -198,7 +206,7 @@ async fn body_pipe_response() {
 
     // and now ensure we can "pipe" the response to another request
     let res2 = client
-        .post(&format!("http://{}/pipe", server.addr()))
+        .post(format!("http://{}/pipe", server.addr()))
         .body(res1)
         .send()
         .await
@@ -509,10 +517,12 @@ async fn close_connection_after_idle_timeout() {
 
     tokio::time::sleep(std::time::Duration::from_secs(2)).await;
 
-    assert!(server
-        .events()
-        .iter()
-        .any(|e| matches!(e, server::Event::ConnectionClosed)));
+    assert!(
+        server
+            .events()
+            .iter()
+            .any(|e| matches!(e, server::Event::ConnectionClosed))
+    );
 }
 
 #[tokio::test]
@@ -529,7 +539,7 @@ async fn http1_reason_phrase() {
     let client = Client::new();
 
     let res = client
-        .get(&format!("http://{}", server.addr()))
+        .get(format!("http://{}", server.addr()))
         .send()
         .await
         .expect("Failed to get");

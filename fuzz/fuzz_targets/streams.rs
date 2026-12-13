@@ -89,8 +89,8 @@ fuzz_target!(|input: (StreamParams, Vec<Operation>)| {
                     .received_reset(reset);
             }
             Operation::Reset(id) => {
-                let _ = SendStream::new(id, &mut state, &mut pending, &connection)
-                    .reset(0u32.into());
+                let _ =
+                    SendStream::new(id, &mut state, &mut pending, &connection).reset(0u32.into());
             }
             Operation::ResetOpened(index) => {
                 if let Some(&id) = opened.get(usize::from(index) % opened.len().max(1)) {

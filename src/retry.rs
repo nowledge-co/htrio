@@ -292,24 +292,22 @@ pub(crate) fn is_retryable_error(err: &crate::Error) -> bool {
     let mut source = err.source();
     while let Some(cause) = source {
         #[cfg(feature = "http3")]
-        if let Some(error) = cause.downcast_ref::<h3::error::StreamError>() {
-            if error.is_request_not_sent()
-                || matches!(error, h3::error::StreamError::RemoteTerminate { code, .. } if *code == h3::error::Code::H3_REQUEST_REJECTED)
-            {
-                return true;
-            }
+        if let Some(error) = cause.downcast_ref::<h3::error::StreamError>()
+            && (error.is_request_not_sent()
+                || matches!(error, h3::error::StreamError::RemoteTerminate { code, .. } if *code == h3::error::Code::H3_REQUEST_REJECTED))
+        {
+            return true;
         }
         #[cfg(feature = "http2")]
-        if let Some(error) = cause.downcast_ref::<h2::Error>() {
-            if (error.is_go_away()
+        if let Some(error) = cause.downcast_ref::<h2::Error>()
+            && ((error.is_go_away()
                 && error.is_remote()
                 && error.reason() == Some(h2::Reason::NO_ERROR))
                 || (error.is_reset()
                     && error.is_remote()
-                    && error.reason() == Some(h2::Reason::REFUSED_STREAM))
-            {
-                return true;
-            }
+                    && error.reason() == Some(h2::Reason::REFUSED_STREAM)))
+        {
+            return true;
         }
         source = cause.source();
     }

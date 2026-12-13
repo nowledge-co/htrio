@@ -15,13 +15,13 @@ mod socks;
 
 use crate::error::BoxError;
 use connect::H3Connector;
-use http::uri::Authority;
 use http::Uri;
+use http::uri::Authority;
 use log::trace;
 use pool::Pool;
 use std::time::Duration;
 
-pub(crate) use pool::{can_send_early, PoolClient};
+pub(crate) use pool::{PoolClient, can_send_early};
 
 /// Returned when a caller-supplied route snapshot or in-flight attempt is invalidated by a
 /// network change and the selection/race owner must discard or recompute candidates.
@@ -207,54 +207,55 @@ impl H3Client {
                             );
                         }
                         match waiter.receive().await {
-                        pool::ConnectingWaitResult::Connected(client) => {
-                            if self
-                                .health
-                                .lock()
-                                .unwrap_or_else(|e| e.into_inner())
-                                .generation
-                                != generation
-                            {
+                            pool::ConnectingWaitResult::Connected(client) => {
+                                if self
+                                    .health
+                                    .lock()
+                                    .unwrap_or_else(|e| e.into_inner())
+                                    .generation
+                                    != generation
+                                {
+                                    break true;
+                                }
+                                if requires_ech && !client.info.uses_ech() {
+                                    return Err(
+                                        "selected ECH route requires a new encrypted handshake"
+                                            .into(),
+                                    );
+                                }
+                                return Ok(client);
+                            }
+                            pool::ConnectingWaitResult::Failed => {
+                                if self
+                                    .health
+                                    .lock()
+                                    .unwrap_or_else(|e| e.into_inner())
+                                    .generation
+                                    != generation
+                                {
+                                    break true;
+                                }
+                                return Err("failed to establish HTTP/3 connection".into());
+                            }
+                            pool::ConnectingWaitResult::Invalidated => {
                                 break true;
                             }
-                            if requires_ech && !client.info.uses_ech() {
-                                return Err(
-                                    "selected ECH route requires a new encrypted handshake".into()
-                                );
+                            pool::ConnectingWaitResult::Cancelled => {
+                                if self
+                                    .health
+                                    .lock()
+                                    .unwrap_or_else(|e| e.into_inner())
+                                    .generation
+                                    != generation
+                                {
+                                    break true;
+                                }
+                                if !retried_after_cancel {
+                                    retried_after_cancel = true;
+                                    continue;
+                                }
+                                return Err("failed to establish HTTP/3 connection".into());
                             }
-                            return Ok(client);
-                        }
-                        pool::ConnectingWaitResult::Failed => {
-                            if self
-                                .health
-                                .lock()
-                                .unwrap_or_else(|e| e.into_inner())
-                                .generation
-                                != generation
-                            {
-                                break true;
-                            }
-                            return Err("failed to establish HTTP/3 connection".into());
-                        }
-                        pool::ConnectingWaitResult::Invalidated => {
-                            break true;
-                        }
-                        pool::ConnectingWaitResult::Cancelled => {
-                            if self
-                                .health
-                                .lock()
-                                .unwrap_or_else(|e| e.into_inner())
-                                .generation
-                                != generation
-                            {
-                                break true;
-                            }
-                            if !retried_after_cancel {
-                                retried_after_cancel = true;
-                                continue;
-                            }
-                            return Err("failed to establish HTTP/3 connection".into());
-                        }
                         }
                     }
                     pool::Connecting::Acquired(lock) => {
@@ -383,10 +384,10 @@ impl H3Client {
         };
         if may_coalesce {
             for (previous, client) in self.pool.coalescing_candidates(key) {
-                if self.connector.can_coalesce(origin, &key.2, &client.info) {
-                    if let Some(client) = self.pool.alias(key.clone(), &previous) {
-                        return Some(client);
-                    }
+                if self.connector.can_coalesce(origin, &key.2, &client.info)
+                    && let Some(client) = self.pool.alias(key.clone(), &previous)
+                {
+                    return Some(client);
                 }
             }
         }
@@ -423,7 +424,12 @@ impl H3Client {
             let distance = generation.wrapping_sub(current);
             distance != 0 && distance < (1_u64 << 63)
         };
-        if !is_newer(self.health.lock().unwrap_or_else(|e| e.into_inner()).generation) {
+        if !is_newer(
+            self.health
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .generation,
+        ) {
             return false;
         }
         // Resolver hooks are application code and may inspect client statistics.
@@ -580,8 +586,8 @@ impl H3Client {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
 
     #[test]
     fn stale_network_notifications_cannot_restore_an_old_generation() {

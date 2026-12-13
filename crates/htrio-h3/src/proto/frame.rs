@@ -340,7 +340,7 @@ impl Frame<Bytes> {
 }
 
 macro_rules! frame_types {
-    {$($name:ident = $val:expr,)*} => {
+    {$($name:ident = $val:expr_2021,)*} => {
         impl FrameType {
             $(pub const $name: FrameType = FrameType($val);)*
         }
@@ -486,7 +486,7 @@ impl SettingId {
 }
 
 macro_rules! setting_identifiers {
-    {$($name:ident = $val:expr,)*} => {
+    {$($name:ident = $val:expr_2021,)*} => {
         impl SettingId {
             $(pub const $name: SettingId = SettingId($val);)*
         }
