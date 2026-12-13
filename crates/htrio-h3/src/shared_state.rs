@@ -2,7 +2,7 @@
 
 use std::{
     borrow::Cow,
-    sync::{atomic::AtomicBool, Mutex, OnceLock},
+    sync::{Mutex, OnceLock, atomic::AtomicBool},
     time::{Duration, Instant},
 };
 

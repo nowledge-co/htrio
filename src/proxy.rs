@@ -3,11 +3,11 @@ use std::fmt;
 use std::sync::Arc;
 
 use http::uri::Scheme;
-use http::{header::HeaderValue, HeaderMap, Uri};
+use http::{HeaderMap, Uri, header::HeaderValue};
 use hyper_util::client::proxy::matcher;
 
-use crate::into_url::{IntoUrl, IntoUrlSealed};
 use crate::Url;
+use crate::into_url::{IntoUrl, IntoUrlSealed};
 
 // # Internals
 //

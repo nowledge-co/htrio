@@ -127,15 +127,15 @@ impl Error {
                 target_arch = "wasm32",
                 any(target_os = "unknown", target_os = "none")
             )))]
-            if let Some(hyper_err) = err.downcast_ref::<hyper::Error>() {
-                if hyper_err.is_timeout() {
-                    return true;
-                }
+            if let Some(hyper_err) = err.downcast_ref::<hyper::Error>()
+                && hyper_err.is_timeout()
+            {
+                return true;
             }
-            if let Some(io) = err.downcast_ref::<io::Error>() {
-                if io.kind() == io::ErrorKind::TimedOut {
-                    return true;
-                }
+            if let Some(io) = err.downcast_ref::<io::Error>()
+                && io.kind() == io::ErrorKind::TimedOut
+            {
+                return true;
             }
             source = err.source();
         }
@@ -154,10 +154,10 @@ impl Error {
         let mut source = self.source();
 
         while let Some(err) = source {
-            if let Some(hyper_err) = err.downcast_ref::<hyper_util::client::legacy::Error>() {
-                if hyper_err.is_connect() {
-                    return true;
-                }
+            if let Some(hyper_err) = err.downcast_ref::<hyper_util::client::legacy::Error>()
+                && hyper_err.is_connect()
+            {
+                return true;
             }
 
             source = err.source();

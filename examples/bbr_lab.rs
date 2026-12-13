@@ -1,7 +1,7 @@
 //! Opt-in HTTP/3 upload measurements; see docs/BBR_LAB.md.
 use bytes::{Buf, Bytes};
 use htrio::http3::{CongestionControl, ConnectionInfo};
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 use std::{
     env,
     error::Error,

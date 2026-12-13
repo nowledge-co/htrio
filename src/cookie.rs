@@ -113,10 +113,7 @@ pub(crate) fn extract_response_cookie_headers<'a>(
 pub(crate) fn extract_response_cookies<'a>(
     headers: &'a hyper::HeaderMap,
 ) -> impl Iterator<Item = Result<Cookie<'a>, CookieParseError>> + 'a {
-    headers
-        .get_all(SET_COOKIE)
-        .iter()
-        .map(Cookie::parse)
+    headers.get_all(SET_COOKIE).iter().map(Cookie::parse)
 }
 
 /// Error representing a parse failure of a 'Set-Cookie' header.
@@ -197,9 +194,9 @@ pub(crate) mod service {
     use std::future::Future;
     use std::pin::Pin;
     use std::sync::Arc;
-    use std::task::ready;
     use std::task::Context;
     use std::task::Poll;
+    use std::task::ready;
     use tower::Service;
     use url::Url;
 
@@ -238,11 +235,11 @@ pub(crate) mod service {
             let clone = self.inner.clone();
             let mut inner = std::mem::replace(&mut self.inner, clone);
             let url = Url::parse(req.uri().to_string().as_str()).expect("invalid URL");
-            if let Some(cookie_store) = self.cookie_store.as_ref() {
-                if req.headers().get(crate::header::COOKIE).is_none() {
-                    let headers = req.headers_mut();
-                    crate::util::add_cookie_header(headers, &**cookie_store, &url);
-                }
+            if let Some(cookie_store) = self.cookie_store.as_ref()
+                && req.headers().get(crate::header::COOKIE).is_none()
+            {
+                let headers = req.headers_mut();
+                crate::util::add_cookie_header(headers, &**cookie_store, &url);
             }
 
             let cookie_store = self.cookie_store.clone();

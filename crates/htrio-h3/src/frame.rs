@@ -139,7 +139,7 @@ where
     pub fn poll_data(
         &mut self,
         cx: &mut Context<'_>,
-    ) -> Poll<Result<Option<impl Buf>, FrameStreamError>> {
+    ) -> Poll<Result<Option<impl Buf + use<S, B>>, FrameStreamError>> {
         if !self.has_data() {
             return Poll::Ready(Ok(None));
         };
@@ -308,10 +308,10 @@ impl FrameDecoder {
                 continue;
             }
 
-            if let Some(min) = self.expected {
-                if src.remaining() < min {
-                    return Ok(None);
-                }
+            if let Some(min) = self.expected
+                && src.remaining() < min
+            {
+                return Ok(None);
             }
 
             let (pos, decoded) = {
@@ -324,7 +324,7 @@ impl FrameDecoder {
                         Ok(_) => {
                             return Err(FrameStreamError::Proto(
                                 FrameProtocolError::MissingSettings,
-                            ))
+                            ));
                         }
                         Err(_) => return Ok(None),
                     }
@@ -528,13 +528,13 @@ mod tests {
     // FrameStream
 
     macro_rules! assert_poll_matches {
-        ($poll_fn:expr, $match:pat) => {
+        ($poll_fn:expr_2021, $match:pat) => {
             assert_matches!(
                 poll_fn($poll_fn).await,
                 $match
             );
         };
-        ($poll_fn:expr, $match:pat if $cond:expr ) => {
+        ($poll_fn:expr_2021, $match:pat if $cond:expr_2021 ) => {
             assert_matches!(
                 poll_fn($poll_fn).await,
                 $match if $cond

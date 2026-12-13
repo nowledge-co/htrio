@@ -122,11 +122,13 @@ mod tests {
     fn priority_queue_coalesces_existing_streams_at_capacity() {
         let shared = Arc::new(SharedState::default());
         for id in (0..256).map(|id| id * 4) {
-            assert!(Handle {
-                shared: shared.clone(),
-                id
-            }
-            .update(Priority::default()));
+            assert!(
+                Handle {
+                    shared: shared.clone(),
+                    id
+                }
+                .update(Priority::default())
+            );
         }
         let existing = Handle {
             shared: shared.clone(),

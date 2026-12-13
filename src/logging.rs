@@ -289,10 +289,10 @@ pub(crate) fn classify_error(error: &(dyn std::error::Error + 'static)) -> &'sta
         if err.is::<crate::error::TimedOut>() || err.is::<tokio::time::error::Elapsed>() {
             return "timeout";
         }
-        if let Some(req_err) = err.downcast_ref::<crate::Error>() {
-            if req_err.is_timeout() {
-                return "timeout";
-            }
+        if let Some(req_err) = err.downcast_ref::<crate::Error>()
+            && req_err.is_timeout()
+        {
+            return "timeout";
         }
         if let Some(connect_err) = err.downcast_ref::<quinn::ConnectError>() {
             return match connect_err {
@@ -346,8 +346,8 @@ pub(crate) fn classify_error(error: &(dyn std::error::Error + 'static)) -> &'sta
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::Mutex;
+    use std::sync::atomic::{AtomicUsize, Ordering};
 
     #[test]
     fn fn_logger_filters_by_level_before_invoking_callback() {

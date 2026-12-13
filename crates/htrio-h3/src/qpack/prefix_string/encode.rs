@@ -111,7 +111,7 @@ const PAD_RIGHT: [u8; 9] = [0, 1, 3, 7, 15, 31, 63, 127, 255];
 const PAD_LEFT: [u8; 9] = [0, 128, 192, 224, 240, 248, 252, 254, 255];
 
 macro_rules! bits_encode {
-    [ $( ( $len:expr => [ $( $byte:expr ),* ] ), )* ] => {
+    [ $( ( $len:expr_2021 => [ $( $byte:expr_2021 ),* ] ), )* ] => {
         [ $(
             EncodeValue{
                 buffer: &[ $( $byte as u8 ),* ],
@@ -439,7 +439,7 @@ mod tests {
     }
 
     macro_rules! encoding {
-        [ $( $code:expr => $( $byte:expr ),* ; )* ] => { $( {
+        [ $( $code:expr_2021 => $( $byte:expr_2021 ),* ; )* ] => { $( {
             let bytes = vec![$( $byte ),*];
             let res = vec![ $code ].hpack_encode();
             assert_eq!(res, Ok(bytes), "fail to encode {}", $code);

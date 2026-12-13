@@ -10,9 +10,9 @@ use tracing::instrument;
 use crate::{
     connection::{self},
     error::{
+        Code, StreamError,
         connection_error_creators::{CloseStream, HandleFrameStreamErrorOnRequestStream},
         internal_error::InternalConnectionError,
-        Code, StreamError,
     },
     frame::{FrameStream, FrameStreamError},
     proto::{
@@ -184,31 +184,32 @@ where
     pub async fn resolve(
         mut self,
     ) -> Result<(Request<()>, RequestStream<C::BidiStream, B>), StreamError> {
-        let decoded = if let Some(encoded) = self.encoded.take() {
-            let state = self.request_stream.inner.conn_state.qpack.clone();
-            match std::future::poll_fn(|cx| {
-                state.poll_decode(
-                    self.request_stream.id().into_inner(),
-                    &encoded,
-                    self.max_field_section_size,
-                    cx,
-                )
-            })
-            .await
-            {
-                Ok(decoded) => Ok(decoded),
-                Err(qpack::DecoderError::HeaderTooLong(size)) => Err(size),
-                Err(error) => {
-                    return Err(self.request_stream.handle_connection_error_on_stream(
-                        InternalConnectionError::new(
-                            Code::QPACK_DECOMPRESSION_FAILED,
-                            error.to_string(),
-                        ),
-                    ))
+        let decoded = match self.encoded.take() {
+            Some(encoded) => {
+                let state = self.request_stream.inner.conn_state.qpack.clone();
+                match std::future::poll_fn(|cx| {
+                    state.poll_decode(
+                        self.request_stream.id().into_inner(),
+                        &encoded,
+                        self.max_field_section_size,
+                        cx,
+                    )
+                })
+                .await
+                {
+                    Ok(decoded) => Ok(decoded),
+                    Err(qpack::DecoderError::HeaderTooLong(size)) => Err(size),
+                    Err(error) => {
+                        return Err(self.request_stream.handle_connection_error_on_stream(
+                            InternalConnectionError::new(
+                                Code::QPACK_DECOMPRESSION_FAILED,
+                                error.to_string(),
+                            ),
+                        ));
+                    }
                 }
             }
-        } else {
-            self.decoded.take().expect("resolved headers available")
+            _ => self.decoded.take().expect("resolved headers available"),
         };
         let fields = match decoded {
             Ok(v) => v.fields,

@@ -1,8 +1,8 @@
+use http::Uri;
 #[cfg(feature = "__tls")]
 use http::header::HeaderValue;
 #[cfg(feature = "__tls")]
 use http::uri::Scheme;
-use http::Uri;
 use hyper::rt::{Read, ReadBufCursor, Write};
 use hyper_util::client::legacy::connect::{Connected, Connection};
 #[cfg(any(feature = "socks", feature = "__tls", unix, target_os = "windows"))]
@@ -11,7 +11,7 @@ use hyper_util::rt::TokioIo;
 use native_tls_crate::{TlsConnector, TlsConnectorBuilder};
 use pin_project_lite::pin_project;
 use tower::util::{BoxCloneSyncServiceLayer, MapRequestLayer};
-use tower::{timeout::TimeoutLayer, util::BoxCloneSyncService, ServiceBuilder};
+use tower::{ServiceBuilder, timeout::TimeoutLayer, util::BoxCloneSyncService};
 use tower_service::Service;
 
 use std::future::Future;
@@ -27,7 +27,7 @@ use self::native_tls_conn::NativeTlsConn;
 #[cfg(feature = "__rustls")]
 use self::rustls_tls_conn::RustlsTlsConn;
 use crate::dns::DynResolver;
-use crate::error::{cast_to_internal_error, BoxError};
+use crate::error::{BoxError, cast_to_internal_error};
 use crate::proxy::{Intercepted, Matcher as ProxyMatcher};
 use sealed::{Conn, Unnameable};
 
@@ -125,14 +125,13 @@ impl PreparedConnections {
     pub(crate) fn insert(&self, uri: &Uri, connection: Conn) {
         let mut ready = self.0.lock().unwrap();
         ready.retain(|_, (when, _)| when.elapsed() < Duration::from_secs(30));
-        if ready.len() >= 64 {
-            if let Some(oldest) = ready
+        if ready.len() >= 64
+            && let Some(oldest) = ready
                 .iter()
                 .min_by_key(|(_, (when, _))| *when)
                 .map(|(key, _)| key.clone())
-            {
-                ready.remove(&oldest);
-            }
+        {
+            ready.remove(&oldest);
         }
         ready.insert(Self::key(uri), (std::time::Instant::now(), connection));
     }
@@ -903,7 +902,7 @@ impl ConnectorService {
         #[cfg(feature = "socks")]
         match proxy.uri().scheme_str().ok_or("proxy scheme expected")? {
             "socks4" | "socks4a" | "socks5" | "socks5h" => {
-                return self.connect_socks(dst, proxy).await
+                return self.connect_socks(dst, proxy).await;
             }
             _ => (),
         }
@@ -1947,8 +1946,8 @@ mod rustls_tls_conn {
 mod socks {
     use tower_service::Service;
 
-    use http::uri::Scheme;
     use http::Uri;
+    use http::uri::Scheme;
     use hyper_util::client::legacy::connect::proxy::{SocksV4, SocksV5};
     use tokio::net::TcpStream;
 
@@ -2051,8 +2050,8 @@ mod socks {
         fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
             match self {
                 Self::SocksNoHostInUrl => None,
-                Self::SocksLocalResolve(ref e) => Some(&**e),
-                Self::SocksConnect(ref e) => Some(&**e),
+                Self::SocksLocalResolve(e) => Some(&**e),
+                Self::SocksConnect(e) => Some(&**e),
             }
         }
     }

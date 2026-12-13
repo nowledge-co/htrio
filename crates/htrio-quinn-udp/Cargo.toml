@@ -1,6 +1,6 @@
 [package]
 publish = ["crates-io"]
-edition = "2021"
+edition = "2024"
 rust-version = "1.89"
 name = "htrio-quinn-udp"
 version = "0.5.17"

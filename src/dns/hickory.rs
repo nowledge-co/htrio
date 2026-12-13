@@ -1,9 +1,9 @@
 //! DNS resolution via the [hickory-resolver](https://github.com/hickory-dns/hickory-dns) crate
 
 use hickory_resolver::{
-    config::{LookupIpStrategy, ResolverConfig, GOOGLE},
-    net::{runtime::TokioRuntimeProvider, NetError},
     TokioResolver,
+    config::{GOOGLE, LookupIpStrategy, ResolverConfig},
+    net::{NetError, runtime::TokioRuntimeProvider},
 };
 use once_cell::sync::OnceCell;
 

@@ -16,7 +16,7 @@ use std::time::Duration;
 use bytes::Bytes;
 use htrio::alt_svc::AltSvcCache;
 use http::{Request, Response, StatusCode, Version};
-use local_tls::{advertise, LocalServer};
+use local_tls::{LocalServer, advertise};
 
 #[derive(Default)]
 struct Resolver {
@@ -547,9 +547,11 @@ async fn proxy_configuration_is_never_bypassed_by_http3() {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
         let mut bytes = [0; 1024];
         let n = stream.read(&mut bytes).await.unwrap();
-        assert!(std::str::from_utf8(&bytes[..n])
-            .unwrap()
-            .starts_with("CONNECT origin.test:"));
+        assert!(
+            std::str::from_utf8(&bytes[..n])
+                .unwrap()
+                .starts_with("CONNECT origin.test:")
+        );
         stream
             .write_all(b"HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\n\r\n")
             .await
@@ -613,10 +615,12 @@ async fn explicit_http3_honors_custom_dns_ports_and_reports_dns_failures() {
     let error = client.get(url).send().await.unwrap_err();
     assert!(error.is_request());
     assert_eq!(error.url().unwrap().as_str(), url);
-    assert!(std::error::Error::source(&error)
-        .unwrap()
-        .to_string()
-        .contains("fixture HTTP/3 DNS failure"));
+    assert!(
+        std::error::Error::source(&error)
+            .unwrap()
+            .to_string()
+            .contains("fixture HTTP/3 DNS failure")
+    );
 }
 
 #[tokio::test]
@@ -650,12 +654,14 @@ async fn tls_versions_and_http_versions_negotiate_locally() {
             response.bytes().await.unwrap();
         }
     }
-    assert!(htrio::Client::builder()
-        .http3_prior_knowledge()
-        .tls_version_max(htrio::tls::Version::TLS_1_2)
-        .build()
-        .unwrap_err()
-        .is_builder());
+    assert!(
+        htrio::Client::builder()
+            .http3_prior_knowledge()
+            .tls_version_max(htrio::tls::Version::TLS_1_2)
+            .build()
+            .unwrap_err()
+            .is_builder()
+    );
 }
 
 #[tokio::test]
@@ -916,18 +922,22 @@ async fn cross_origin_coalescing_is_opt_in_and_rechecks_certificate_authority() 
             expires_at: std::time::SystemTime::now() + Duration::from_secs(60),
             persist: false,
         }]);
-        assert!(client
-            .get(format!(
-                "https://uncovered.test:{}/must-not-dispatch",
-                server.addr.port()
-            ))
-            .send()
-            .await
-            .is_err());
-        assert!(server
-            .requests()
-            .iter()
-            .all(|request| request.uri().host() != Some("uncovered.test")));
+        assert!(
+            client
+                .get(format!(
+                    "https://uncovered.test:{}/must-not-dispatch",
+                    server.addr.port()
+                ))
+                .send()
+                .await
+                .is_err()
+        );
+        assert!(
+            server
+                .requests()
+                .iter()
+                .all(|request| request.uri().host() != Some("uncovered.test"))
+        );
         let response = client
             .get(server.url("/still-healthy"))
             .send()

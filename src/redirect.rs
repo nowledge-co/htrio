@@ -11,7 +11,7 @@ use crate::header::{AUTHORIZATION, COOKIE, PROXY_AUTHORIZATION, REFERER, WWW_AUT
 use http::{HeaderMap, HeaderValue};
 use hyper::StatusCode;
 
-use crate::{async_impl, Url};
+use crate::{Url, async_impl};
 use tower_http::follow_redirect::policy::{
     Action as TowerAction, Attempt as TowerAttempt, Policy as TowerPolicy,
 };
@@ -337,12 +337,11 @@ impl TowerPolicy<async_impl::body::Body, crate::Error> for TowerRedirectPolicy {
     fn on_request(&mut self, req: &mut http::Request<async_impl::body::Body>) {
         if let Ok(next_url) = Url::parse(&req.uri().to_string()) {
             remove_sensitive_headers(req.headers_mut(), &next_url, &self.urls);
-            if self.referer {
-                if let Some(previous_url) = self.urls.last() {
-                    if let Some(v) = make_referer(&next_url, previous_url) {
-                        req.headers_mut().insert(REFERER, v);
-                    }
-                }
+            if self.referer
+                && let Some(previous_url) = self.urls.last()
+                && let Some(v) = make_referer(&next_url, previous_url)
+            {
+                req.headers_mut().insert(REFERER, v);
             }
         };
     }
@@ -411,7 +410,7 @@ fn test_redirect_policy_custom() {
 
 #[test]
 fn test_remove_sensitive_headers() {
-    use hyper::header::{HeaderValue, ACCEPT, AUTHORIZATION, COOKIE};
+    use hyper::header::{ACCEPT, AUTHORIZATION, COOKIE, HeaderValue};
 
     let mut headers = HeaderMap::new();
     headers.insert(ACCEPT, HeaderValue::from_static("*/*"));
@@ -435,7 +434,7 @@ fn test_remove_sensitive_headers() {
 
 #[test]
 fn test_remove_sensitive_headers_on_scheme_downgrade_same_host_port() {
-    use hyper::header::{HeaderValue, ACCEPT, AUTHORIZATION, COOKIE};
+    use hyper::header::{ACCEPT, AUTHORIZATION, COOKIE, HeaderValue};
 
     let mut headers = HeaderMap::new();
     headers.insert(ACCEPT, HeaderValue::from_static("*/*"));

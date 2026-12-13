@@ -103,8 +103,8 @@ fn read_bits(src: &[u8], mut byte_offset: u32, mut bit_offset: u32, len: u32) ->
 macro_rules! bits_decode {
     // general way
     (
-        lookup: $count:expr, [
-        $($sym:expr,)*
+        lookup: $count:expr_2021, [
+        $($sym:expr_2021,)*
         $(=> $sub:ident,)* ]
     ) => {
         HuffmanDecoder {
@@ -116,7 +116,7 @@ macro_rules! bits_decode {
         }
     };
     // 2-final
-    ( $first:expr, $second:expr ) => {
+    ( $first:expr_2021, $second:expr_2021 ) => {
         HuffmanDecoder {
             lookup: 1,
             table: &[
@@ -126,7 +126,7 @@ macro_rules! bits_decode {
         }
     };
     // 4-final
-    ( $first:expr, $second:expr, $third:expr, $fourth:expr ) => {
+    ( $first:expr_2021, $second:expr_2021, $third:expr_2021, $fourth:expr_2021 ) => {
         HuffmanDecoder {
             lookup: 2,
             table: &[
@@ -138,7 +138,7 @@ macro_rules! bits_decode {
         }
     };
     // 2-final-partial
-    ( $first:expr, => $second:ident ) => {
+    ( $first:expr_2021, => $second:ident ) => {
         HuffmanDecoder {
             lookup: 1,
             table: &[
@@ -370,7 +370,7 @@ mod tests {
     }
 
     macro_rules! decoding {
-        [ $( $code:expr => $( $byte:expr ),* ; )* ] => { $( {
+        [ $( $code:expr_2021 => $( $byte:expr_2021 ),* ; )* ] => { $( {
             let bytes = vec![$( $byte ),*];
             let res: Result<Vec<_>, Error> = bytes.hpack_decode().collect();
             assert_eq!(res, Ok(vec![$code]), "fail to decode {}", $code);

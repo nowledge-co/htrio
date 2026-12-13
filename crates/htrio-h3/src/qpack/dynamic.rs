@@ -1,6 +1,6 @@
 use std::{
     borrow::Cow,
-    collections::{btree_map::Entry as BTEntry, hash_map::Entry, BTreeMap, HashMap, VecDeque},
+    collections::{BTreeMap, HashMap, VecDeque, btree_map::Entry as BTEntry, hash_map::Entry},
 };
 
 use super::{field::HeaderField, static_::StaticTable};
@@ -404,13 +404,12 @@ impl DynamicTable {
                 .max()
                 .copied()
                 .filter(|largest| *largest > self.largest_known_received)
+                && let BTEntry::Occupied(mut entry) = self.blocked_streams.entry(largest)
             {
-                if let BTEntry::Occupied(mut entry) = self.blocked_streams.entry(largest) {
-                    *entry.get_mut() -= 1;
-                    self.blocked_count -= 1;
-                    if *entry.get() == 0 {
-                        entry.remove();
-                    }
+                *entry.get_mut() -= 1;
+                self.blocked_count -= 1;
+                if *entry.get() == 0 {
+                    entry.remove();
                 }
             }
             self.track_cancel(b.iter().map(|(x, y)| (*x, *y)))?;
@@ -444,16 +443,16 @@ impl DynamicTable {
 
             self.vas.drop();
 
-            if let Entry::Occupied(e) = self.name_map.entry(field.name.clone()) {
-                if self.vas.evicted(*e.get()) {
-                    e.remove();
-                }
+            if let Entry::Occupied(e) = self.name_map.entry(field.name.clone())
+                && self.vas.evicted(*e.get())
+            {
+                e.remove();
             }
 
-            if let Entry::Occupied(e) = self.field_map.entry(field) {
-                if self.vas.evicted(*e.get()) {
-                    e.remove();
-                }
+            if let Entry::Occupied(e) = self.field_map.entry(field)
+                && self.vas.evicted(*e.get())
+            {
+                e.remove();
             }
         }
         Ok(())

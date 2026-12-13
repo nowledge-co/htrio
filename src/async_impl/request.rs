@@ -3,8 +3,6 @@ use std::fmt;
 use std::future::Future;
 use std::time::Duration;
 
-#[cfg(any(feature = "query", feature = "form", feature = "json"))]
-use serde::Serialize;
 use super::body::Body;
 use super::client::{Client, Pending};
 #[cfg(feature = "multipart")]
@@ -17,7 +15,9 @@ use crate::header::CONTENT_LENGTH;
 use crate::header::CONTENT_TYPE;
 use crate::header::{HeaderMap, HeaderName, HeaderValue};
 use crate::{Method, Url};
-use http::{request::Parts, Extensions, Request as HttpRequest, Version};
+use http::{Extensions, Request as HttpRequest, Version, request::Parts};
+#[cfg(any(feature = "query", feature = "form", feature = "json"))]
+use serde::Serialize;
 
 /// A request which can be executed with `Client::execute()`.
 pub struct Request {
@@ -371,10 +371,10 @@ impl RequestBuilder {
                 error = Some(crate::error::builder(err));
             }
         }
-        if let Ok(ref mut req) = self.request {
-            if let Some("") = req.url().query() {
-                req.url_mut().set_query(None);
-            }
+        if let Ok(ref mut req) = self.request
+            && let Some("") = req.url().query()
+        {
+            req.url_mut().set_query(None);
         }
         if let Some(err) = error {
             self.request = Err(err);
@@ -680,9 +680,8 @@ impl TryFrom<Request> for HttpRequest<Body> {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, not(feature = "rustls-no-provider")))]
 mod tests {
-    #![cfg(not(feature = "rustls-no-provider"))]
 
     use super::*;
     #[cfg(feature = "query")]

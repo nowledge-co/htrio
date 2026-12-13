@@ -4,26 +4,30 @@ use std::future::Future;
 use std::net::IpAddr;
 use std::pin::Pin;
 use std::sync::Arc;
-use std::task::{ready, Context, Poll};
+use std::task::{Context, Poll, ready};
 use std::time::Duration;
 use std::{collections::HashMap, convert::TryInto, net::SocketAddr};
 use std::{fmt, str};
 
+use super::Body;
 use super::request::{Request, RequestBuilder};
 use super::response::Response;
-use super::Body;
-#[cfg(feature = "http3")]
-use crate::async_impl::h3_client::connect::{H3ClientConfig, H3Connector};
+#[cfg(feature = "__tls")]
+use crate::Certificate;
+#[cfg(any(feature = "__native-tls", feature = "__rustls"))]
+use crate::Identity;
 #[cfg(feature = "http3")]
 use crate::async_impl::h3_client::H3Client;
+#[cfg(feature = "http3")]
+use crate::async_impl::h3_client::connect::{H3ClientConfig, H3Connector};
 use crate::config::{RequestConfig, TotalTimeout};
 #[cfg(unix)]
 use crate::connect::uds::UnixSocketProvider;
 #[cfg(target_os = "windows")]
 use crate::connect::windows_named_pipe::WindowsNamedPipeProvider;
 use crate::connect::{
-    sealed::{Conn, Unnameable},
     BoxedConnectorLayer, BoxedConnectorService, Connector, ConnectorBuilder,
+    sealed::{Conn, Unnameable},
 };
 #[cfg(feature = "cookies")]
 use crate::cookie;
@@ -31,7 +35,7 @@ use crate::cookie;
 use crate::cookie::service::CookieService;
 #[cfg(feature = "hickory-dns")]
 use crate::dns::hickory::HickoryDnsResolver;
-use crate::dns::{gai::GaiResolver, DnsResolverWithOverrides, DynResolver, Resolve};
+use crate::dns::{DnsResolverWithOverrides, DynResolver, Resolve, gai::GaiResolver};
 use crate::error::{self, BoxError};
 use crate::into_url::try_uri;
 use crate::proxy::Matcher as ProxyMatcher;
@@ -40,15 +44,11 @@ use crate::redirect::{self, TowerRedirectPolicy};
 use crate::tls::CertificateRevocationList;
 #[cfg(feature = "__tls")]
 use crate::tls::{self, TlsBackend};
-#[cfg(feature = "__tls")]
-use crate::Certificate;
-#[cfg(any(feature = "__native-tls", feature = "__rustls"))]
-use crate::Identity;
 use crate::{IntoUrl, Method, Proxy, Url};
 
-use http::header::{Entry, HeaderMap, HeaderValue, ACCEPT, PROXY_AUTHORIZATION, USER_AGENT};
-use http::uri::Scheme;
 use http::Uri;
+use http::header::{ACCEPT, Entry, HeaderMap, HeaderValue, PROXY_AUTHORIZATION, USER_AGENT};
+use http::uri::Scheme;
 use hyper_util::client::legacy::connect::HttpConnector;
 #[cfg(feature = "__native-tls")]
 use native_tls_crate::TlsConnector;
@@ -832,7 +832,8 @@ impl ClientBuilder {
 
                     // Allow user to have installed a runtime default.
                     // If not, we ship with _our_ recommended default.
-                    let provider = rustls::crypto::CryptoProvider::get_default().cloned()
+                    let provider = rustls::crypto::CryptoProvider::get_default()
+                        .cloned()
                         .unwrap_or_else(default_rustls_crypto_provider);
 
                     // Build TLS config
@@ -848,7 +849,9 @@ impl ClientBuilder {
                         Arc::new(NoVerifier)
                     } else if !config.hostname_verification {
                         if !config.tls_certs_only {
-                            return Err(error::builder("disabling rustls hostname verification only allowed with tls_certs_only()"));
+                            return Err(error::builder(
+                                "disabling rustls hostname verification only allowed with tls_certs_only()",
+                            ));
                         }
                         Arc::new(IgnoreHostname::new(
                             crate::tls::rustls_store(config.root_certs)?,
@@ -1038,7 +1041,9 @@ impl ClientBuilder {
             }
             if matches!(config.http_version_pref, HttpVersionPref::Http3) && h3_connector.is_none()
             {
-                return Err(error::builder("HTTP/3 requires rustls, TLS 1.3, and an IP transport without an interface binding"));
+                return Err(error::builder(
+                    "HTTP/3 requires rustls, TLS 1.3, and an IP transport without an interface binding",
+                ));
             }
         }
 
@@ -2939,7 +2944,7 @@ impl Client {
     pub fn execute(
         &self,
         request: Request,
-    ) -> impl Future<Output = Result<Response, crate::Error>> {
+    ) -> impl Future<Output = Result<Response, crate::Error>> + use<> {
         self.execute_request(request)
     }
 
@@ -3389,8 +3394,8 @@ impl Future for Pending {
     fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
         let inner = self.inner();
         match inner.get_mut() {
-            PendingInner::Request(ref mut req) => Pin::new(req).poll(cx),
-            PendingInner::Error(ref mut err) => Poll::Ready(Err(err
+            PendingInner::Request(req) => Pin::new(req).poll(cx),
+            PendingInner::Error(err) => Poll::Ready(Err(err
                 .take()
                 .expect("Pending error polled more than once"))),
         }
@@ -3401,20 +3406,20 @@ impl Future for PendingRequest {
     type Output = Result<Response, crate::Error>;
 
     fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
-        if let Some(delay) = self.as_mut().total_timeout().as_mut().as_pin_mut() {
-            if let Poll::Ready(()) = delay.poll(cx) {
-                return Poll::Ready(Err(
-                    crate::error::request(crate::error::TimedOut).with_url(self.url.clone())
-                ));
-            }
+        if let Some(delay) = self.as_mut().total_timeout().as_mut().as_pin_mut()
+            && let Poll::Ready(()) = delay.poll(cx)
+        {
+            return Poll::Ready(Err(
+                crate::error::request(crate::error::TimedOut).with_url(self.url.clone())
+            ));
         }
 
-        if let Some(delay) = self.as_mut().read_timeout().as_mut().as_pin_mut() {
-            if let Poll::Ready(()) = delay.poll(cx) {
-                return Poll::Ready(Err(
-                    crate::error::request(crate::error::TimedOut).with_url(self.url.clone())
-                ));
-            }
+        if let Some(delay) = self.as_mut().read_timeout().as_mut().as_pin_mut()
+            && let Poll::Ready(()) = delay.poll(cx)
+        {
+            return Poll::Ready(Err(
+                crate::error::request(crate::error::TimedOut).with_url(self.url.clone())
+            ));
         }
 
         let res = match self.as_mut().in_flight().get_mut() {
@@ -3481,9 +3486,8 @@ fn default_quic_transport_config() -> TransportConfig {
     transport_config
 }
 
-#[cfg(test)]
+#[cfg(all(test, not(feature = "rustls-no-provider")))]
 mod tests {
-    #![cfg(not(feature = "rustls-no-provider"))]
 
     #[cfg(feature = "http3")]
     #[test]
@@ -3494,18 +3498,24 @@ mod tests {
         assert_eq!(CongestionControl::default(), CongestionControl::Bbr3);
 
         let now = Instant::now();
-        assert!(super::quic_congestion_factory(CongestionControl::default())
-            .build(now, 1200)
-            .into_any()
-            .is::<quinn::congestion::Bbr3>());
-        assert!(super::quic_congestion_factory(CongestionControl::Cubic)
-            .build(now, 1200)
-            .into_any()
-            .is::<quinn::congestion::Cubic>());
-        assert!(super::quic_congestion_factory(CongestionControl::Bbr1)
-            .build(now, 1200)
-            .into_any()
-            .is::<quinn::congestion::Bbr>());
+        assert!(
+            super::quic_congestion_factory(CongestionControl::default())
+                .build(now, 1200)
+                .into_any()
+                .is::<quinn::congestion::Bbr3>()
+        );
+        assert!(
+            super::quic_congestion_factory(CongestionControl::Cubic)
+                .build(now, 1200)
+                .into_any()
+                .is::<quinn::congestion::Cubic>()
+        );
+        assert!(
+            super::quic_congestion_factory(CongestionControl::Bbr1)
+                .build(now, 1200)
+                .into_any()
+                .is::<quinn::congestion::Bbr>()
+        );
     }
 
     #[tokio::test]

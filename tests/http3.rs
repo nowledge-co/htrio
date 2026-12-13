@@ -316,9 +316,11 @@ async fn http3_test_h3_stop_sending_before_response_no_error_request_body() {
     tokio::time::timeout(std::time::Duration::from_secs(2), request_tx.closed())
         .await
         .unwrap();
-    assert!(request_tx
-        .send(bytes::Bytes::from_static(b"late request chunk"))
-        .is_err());
+    assert!(
+        request_tx
+            .send(bytes::Bytes::from_static(b"late request chunk"))
+            .is_err()
+    );
     drop(request_tx);
 
     response_tx

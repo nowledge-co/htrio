@@ -204,7 +204,7 @@ async fn test_redirect_removes_sensitive_headers() {
     htrio::Client::builder()
         .build()
         .unwrap()
-        .get(&format!("http://{}/sensitive", mid_server.addr()))
+        .get(format!("http://{}/sensitive", mid_server.addr()))
         .header(
             htrio::header::COOKIE,
             htrio::header::HeaderValue::from_static("foo=bar"),
@@ -277,7 +277,7 @@ async fn test_referer_is_not_set_if_disabled() {
         .referer(false)
         .build()
         .unwrap()
-        .get(&format!("http://{}/no-refer", server.addr()))
+        .get(format!("http://{}/no-refer", server.addr()))
         .send()
         .await
         .unwrap();

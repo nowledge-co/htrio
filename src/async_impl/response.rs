@@ -318,14 +318,17 @@ impl Response {
 
         // loop to ignore unrecognized frames
         loop {
-            if let Some(res) = self.res.body_mut().frame().await {
-                let frame = res.map_err(crate::error::decode)?;
-                if let Ok(buf) = frame.into_data() {
-                    return Ok(Some(buf));
+            match self.res.body_mut().frame().await {
+                Some(res) => {
+                    let frame = res.map_err(crate::error::decode)?;
+                    if let Ok(buf) = frame.into_data() {
+                        return Ok(Some(buf));
+                    }
+                    // else continue
                 }
-                // else continue
-            } else {
-                return Ok(None);
+                _ => {
+                    return Ok(None);
+                }
             }
         }
     }

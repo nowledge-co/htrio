@@ -8,8 +8,8 @@ use std::{
     net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV4, SocketAddrV6},
     os::unix::io::AsRawFd,
     sync::{
-        atomic::{AtomicBool, AtomicUsize, Ordering},
         Mutex,
+        atomic::{AtomicBool, AtomicUsize, Ordering},
     },
     time::Instant,
 };
@@ -17,7 +17,7 @@ use std::{
 use socket2::SockRef;
 
 use super::{
-    cmsg, log_sendmsg_error, EcnCodepoint, RecvMeta, Transmit, UdpSockRef, IO_ERROR_LOG_INTERVAL,
+    EcnCodepoint, IO_ERROR_LOG_INTERVAL, RecvMeta, Transmit, UdpSockRef, cmsg, log_sendmsg_error,
 };
 
 // Adapted from https://github.com/apple-oss-distributions/xnu/blob/8d741a5de7ff4191bf97d57b9f54c2f6d4a15585/bsd/sys/socket_private.h
@@ -36,7 +36,7 @@ pub(crate) struct msghdr_x {
 }
 
 #[cfg(apple_fast)]
-extern "C" {
+unsafe extern "C" {
     fn recvmsg_x(
         s: libc::c_int,
         msgp: *const msghdr_x,
@@ -116,12 +116,11 @@ impl UdpSocketState {
         // mac and ios do not support IP_RECVTOS on dual-stack sockets :(
         // older macos versions also don't have the flag and will error out if we don't ignore it
         #[cfg(not(any(target_os = "openbsd", target_os = "netbsd", solarish)))]
-        if is_ipv4 || !io.only_v6()? {
-            if let Err(_err) =
+        if (is_ipv4 || !io.only_v6()?)
+            && let Err(_err) =
                 set_socket_option(&*io, libc::IPPROTO_IP, libc::IP_RECVTOS, OPTION_ON)
-            {
-                crate::log::debug!("Ignoring error setting IP_RECVTOS on socket: {_err:?}");
-            }
+        {
+            crate::log::debug!("Ignoring error setting IP_RECVTOS on socket: {_err:?}");
         }
 
         let mut may_fragment = false;
@@ -311,10 +310,8 @@ fn send(
     {
         let addr = io.local_addr()?;
         let is_ipv4 = addr.family() == libc::AF_INET as libc::sa_family_t;
-        if is_ipv4 {
-            if let Some(socket) = addr.as_socket_ipv4() {
-                encode_src_ip = socket.ip() == &Ipv4Addr::UNSPECIFIED;
-            }
+        if is_ipv4 && let Some(socket) = addr.as_socket_ipv4() {
+            encode_src_ip = socket.ip() == &Ipv4Addr::UNSPECIFIED;
         }
     }
     let mut msg_hdr: libc::msghdr = unsafe { mem::zeroed() };

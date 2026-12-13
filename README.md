@@ -291,7 +291,7 @@ Run tests with bounded concurrency:
 
 ```sh
 cargo fmt --all -- --check
-find src tests examples -name '*.rs' -print0 | xargs -0 rustfmt --edition 2021 --check
+find src tests examples -name '*.rs' -print0 | xargs -0 rustfmt --edition 2024 --check
 cargo test --locked -j 2 --features blocking,socks,hickory-dns,native-tls -- --test-threads=2
 cargo test -p htrio-h3 --locked -j 2 --all-features --lib -- --test-threads=2
 ```

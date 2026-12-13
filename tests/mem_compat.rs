@@ -12,7 +12,7 @@ use htrio as reqwest;
 mod support;
 use futures_util::StreamExt;
 use http_body_util::BodyExt;
-use reqwest::header::{HeaderMap, HeaderValue, AUTHORIZATION, CONTENT_TYPE};
+use reqwest::header::{AUTHORIZATION, CONTENT_TYPE, HeaderMap, HeaderValue};
 use std::time::Duration;
 use support::server;
 
@@ -111,10 +111,12 @@ async fn attachment_upload_uses_streaming_multipart_and_dual_auth() {
     let server = server::http(|request| async move {
         assert_eq!(request.headers()[AUTHORIZATION], "Bearer fixture-token");
         assert_eq!(request.headers()["x-nmem-api-key"], "fixture-token");
-        assert!(request.headers()[CONTENT_TYPE]
-            .to_str()
-            .unwrap()
-            .starts_with("multipart/form-data; boundary="));
+        assert!(
+            request.headers()[CONTENT_TYPE]
+                .to_str()
+                .unwrap()
+                .starts_with("multipart/form-data; boundary=")
+        );
         let body = request.collect().await.unwrap().to_bytes();
         let body = String::from_utf8(body.to_vec()).unwrap();
         assert!(body.contains("name=\"manifest\""));

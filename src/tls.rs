@@ -75,10 +75,10 @@
 
 #[cfg(feature = "__rustls")]
 use rustls::{
+    DigitallySignedStruct, Error as TLSError, RootCertStore, SignatureScheme,
     client::danger::HandshakeSignatureValid, client::danger::ServerCertVerified,
     client::danger::ServerCertVerifier, crypto::WebPkiSupportedAlgorithms,
-    server::ParsedCertificate, DigitallySignedStruct, Error as TLSError, RootCertStore,
-    SignatureScheme,
+    server::ParsedCertificate,
 };
 use rustls_pki_types::pem::PemObject;
 #[cfg(feature = "__rustls")]
@@ -379,7 +379,7 @@ impl Identity {
     /// This requires the `rustls(-...)` Cargo feature enabled.
     #[cfg(feature = "__rustls")]
     pub fn from_pem(buf: &[u8]) -> crate::Result<Identity> {
-        use rustls_pki_types::{pem::SectionKind, PrivateKeyDer};
+        use rustls_pki_types::{PrivateKeyDer, pem::SectionKind};
         use std::io::Cursor;
 
         let (key, certs) = {
@@ -402,7 +402,7 @@ impl Identity {
                     _ => {
                         return Err(crate::error::builder(TLSError::General(String::from(
                             "No valid certificate was found",
-                        ))))
+                        ))));
                     }
                 }
             }

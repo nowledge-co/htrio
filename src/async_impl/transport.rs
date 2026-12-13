@@ -45,15 +45,15 @@ mod http3 {
 
     use http::{Request, Response, StatusCode, Uri, Version};
 
-    use super::super::body::{boxed, ResponseBody};
+    use super::super::body::{ResponseBody, boxed};
     use super::super::client::HyperClient;
     use super::super::h3_client::{H3Client, PoolClient, Route, RouteInvalidated};
+    use crate::Body;
     use crate::alt_svc::AltSvcCache;
     use crate::error::{self, BoxError};
     use crate::http3::{RecoveryReason, TransportInfo, TransportSelection};
-    use crate::logging::{classify_error, sanitize_origin, ClientLogger, LogLevel};
+    use crate::logging::{ClientLogger, LogLevel, classify_error, sanitize_origin};
     use crate::proxy::Matcher;
-    use crate::Body;
 
     const LOG_TARGET: &str = "htrio::transport";
     const MAX_NETWORK_RECOMPUTATIONS: usize = 2;
@@ -104,10 +104,10 @@ mod http3 {
     impl Http3Transport {
         fn sync_generation(&mut self) -> u64 {
             let generation = self.cache.generation();
-            if let Some(client) = self.client.as_mut() {
-                if client.network_generation(generation) {
-                    self.tcp_preconnect.ready.clear();
-                }
+            if let Some(client) = self.client.as_mut()
+                && client.network_generation(generation)
+            {
+                self.tcp_preconnect.ready.clear();
             }
             generation
         }
@@ -490,10 +490,7 @@ mod http3 {
                                     };
                                     self.annotate(&mut response, started, selection);
                                     self.log_transport_selected(
-                                        &origin,
-                                        &response,
-                                        started,
-                                        selection,
+                                        &origin, &response, started, selection,
                                     );
                                     self.observe(&origin, &response, started, generation);
                                     return Ok(response);
@@ -511,15 +508,14 @@ mod http3 {
                             self.annotate(&mut response, started, selection);
                             if selection == TransportSelection::TcpRace
                                 && generation == self.cache.generation()
+                                && let Some(alternative) = probe_candidates.get(failed.len())
                             {
-                                if let Some(alternative) = probe_candidates.get(failed.len()) {
-                                    self.probe_after_tcp(
-                                        &origin,
-                                        alternative.clone(),
-                                        proxy.as_ref(),
-                                        generation,
-                                    );
-                                }
+                                self.probe_after_tcp(
+                                    &origin,
+                                    alternative.clone(),
+                                    proxy.as_ref(),
+                                    generation,
+                                );
                             }
                             if generation == self.cache.generation() {
                                 for alternative in failed {
@@ -666,10 +662,9 @@ mod http3 {
                 if result
                     .as_ref()
                     .is_ok_and(|response| response.status() == StatusCode::MISDIRECTED_REQUEST)
+                    && let Some(client) = self.client.as_ref()
                 {
-                    if let Some(client) = self.client.as_ref() {
-                        client.reject_connection(&connection);
-                    }
+                    client.reject_connection(&connection);
                 }
                 if result.is_ok() || pending.is_none() || attempt == 1 {
                     return result;
@@ -895,13 +890,12 @@ mod http3 {
                 // connections without early data (whose connect_time can finish before TLS
                 // confirmation) and only when the response belongs to the current network
                 // generation.
-                if let Some(info) = response.extensions().get::<crate::http3::ConnectionInfo>() {
-                    if !info.used_early_data()
-                        && info.early_data_status() == crate::http3::EarlyDataStatus::NotAttempted
-                    {
-                        self.cache
-                            .observe_connect_time(origin, info.connect_time(), generation);
-                    }
+                if let Some(info) = response.extensions().get::<crate::http3::ConnectionInfo>()
+                    && !info.used_early_data()
+                    && info.early_data_status() == crate::http3::EarlyDataStatus::NotAttempted
+                {
+                    self.cache
+                        .observe_connect_time(origin, info.connect_time(), generation);
                 }
             }
         }

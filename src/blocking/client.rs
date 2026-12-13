@@ -6,7 +6,7 @@ use std::future::Future;
 use std::net::IpAddr;
 use std::net::SocketAddr;
 use std::sync::Arc;
-use std::task::{ready, Poll};
+use std::task::{Poll, ready};
 use std::thread;
 use std::time::Duration;
 
@@ -19,21 +19,21 @@ use tower::Service;
 use super::request::{Request, RequestBuilder};
 use super::response::Response;
 use super::wait;
+#[cfg(feature = "__tls")]
+use crate::Certificate;
+#[cfg(any(feature = "__native-tls", feature = "__rustls"))]
+use crate::Identity;
+use crate::connect::BoxedConnectorService;
 use crate::connect::sealed::{Conn, Unnameable};
 #[cfg(unix)]
 use crate::connect::uds::UnixSocketProvider;
-use crate::connect::BoxedConnectorService;
 use crate::dns::Resolve;
 use crate::error::BoxError;
 #[cfg(feature = "__tls")]
 use crate::tls;
 #[cfg(feature = "__rustls")]
 use crate::tls::CertificateRevocationList;
-#[cfg(feature = "__tls")]
-use crate::Certificate;
-#[cfg(any(feature = "__native-tls", feature = "__rustls"))]
-use crate::Identity;
-use crate::{async_impl, header, redirect, IntoUrl, Method, Proxy};
+use crate::{IntoUrl, Method, Proxy, async_impl, header, redirect};
 
 /// A `Client` to make Requests with.
 ///

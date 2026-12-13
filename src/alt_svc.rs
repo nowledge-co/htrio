@@ -215,15 +215,15 @@ impl AltSvcCache {
         let mut state = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         prune(&mut state, now);
         for (origin, alternatives) in grouped {
-            if state.origins.len() >= self.capacity && !state.origins.contains_key(&origin) {
-                if let Some(oldest) = state
+            if state.origins.len() >= self.capacity
+                && !state.origins.contains_key(&origin)
+                && let Some(oldest) = state
                     .origins
                     .iter()
                     .min_by_key(|(_, entry)| entry.sequence)
                     .map(|(key, _)| key.clone())
-                {
-                    state.origins.remove(&oldest);
-                }
+            {
+                state.origins.remove(&oldest);
             }
             state.sequence = state.sequence.wrapping_add(1);
             let sequence = state.sequence;
@@ -427,15 +427,14 @@ impl AltSvcCache {
         if clear || alternatives.is_empty() {
             return;
         }
-        if state.origins.len() >= self.capacity {
-            if let Some(oldest) = state
+        if state.origins.len() >= self.capacity
+            && let Some(oldest) = state
                 .origins
                 .iter()
                 .min_by_key(|(_, entry)| entry.sequence)
                 .map(|(key, _)| key.clone())
-            {
-                state.origins.remove(&oldest);
-            }
+        {
+            state.origins.remove(&oldest);
         }
         state.sequence = state.sequence.wrapping_add(1);
         let sequence = state.sequence;
@@ -679,9 +678,11 @@ mod tests {
             let expired: Uri = "https://expired.test/".parse().unwrap();
             learn(&cache, &expired.to_string(), "h3=\":443\"");
             expire(&cache, &expired, 0);
-            assert!(cache
-                .candidates(&"https://missing.test/".parse().unwrap())
-                .is_empty());
+            assert!(
+                cache
+                    .candidates(&"https://missing.test/".parse().unwrap())
+                    .is_empty()
+            );
 
             if snapshot_first {
                 assert_eq!(cache.snapshot().len(), 1);
