@@ -30,3 +30,7 @@ Git/path consumers. Changes are maintained and pushed with htrio.
   `af9eca9926d6bb0faa3484854120bf2b00ad1e8d`, retaining the IETF 2% loss
   threshold. Feed it per-packet send, ACK, loss, and ECN events, and let it
   control pacing rate and GSO send quantum.
+- Buffer up to 4 client packets arriving before their encryption keys, skip
+  empty `STREAM` frames on zero-byte writes, default `AckFrequencyConfig`
+  `reordering_threshold` to 3 (matching `packet_threshold`), and bound local
+  connection ID collision retries with graceful `CidsExhausted` handling.

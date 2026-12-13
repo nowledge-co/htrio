@@ -23,3 +23,5 @@ Git/path consumers. Changes are maintained and pushed with htrio.
 - Grow receive buffers when rebinding to a socket with a larger GRO capacity,
   retaining the largest allocation across rebinds so the previous socket can
   continue delivering complete GRO trains.
+- Stamp each received UDP batch with its own `runtime.now()` receive time so
+  concurrent sends cannot produce stale timestamps and zero RTT samples.

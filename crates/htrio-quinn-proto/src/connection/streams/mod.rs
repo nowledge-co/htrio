@@ -284,7 +284,7 @@ impl<'a> SendStream<'a> {
         self.state.data_sent += written.bytes as u64;
         self.state.buffered_data += written.bytes as u64;
         trace!(stream = %self.id, "wrote {} bytes", written.bytes);
-        if !was_pending {
+        if !was_pending && stream.is_pending() {
             self.state.pending.push_pending(self.id, stream.priority);
         }
         Ok(written)

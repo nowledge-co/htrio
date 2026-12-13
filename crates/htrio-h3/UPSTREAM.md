@@ -42,3 +42,8 @@ connection while request resolver futures await encoder instructions.
 - Restore authenticated peer SETTINGS for accepted 0-RTT connections, reject
   reductions, and provide bounded waiters for fresh peer settings. Compression
   tables and stream identifiers always start fresh.
+- Report truncated DATA frames as `UnexpectedEnd`, drain buffered DATA before
+  polling the transport for backpressure, enforce connection-wide ignored-frame
+  budgets and cooperative yielding, require SETTINGS as the first control-stream
+  frame before skipping unknown frames, use fallible `HeaderMap` capacity
+  operations, and reject pseudo-headers after regular header fields.
