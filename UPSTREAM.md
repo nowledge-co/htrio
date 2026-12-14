@@ -53,20 +53,20 @@ the intervening security, protocol, and compatibility changes were inspected.
 Quinn and rustls provide the QUIC transport and TLS implementation. quiche and
 BoringSSL are deferred; neither is a dependency or an implemented backend.
 
-HTTP/3 uses the local `htrio-h3` 0.0.11 and `htrio-h3-quinn` 0.0.13 workspace
+HTTP/3 uses the local `htrio-h3` 0.0.12 and `htrio-h3-quinn` 0.0.14 workspace
 packages under `crates/`, derived from h3 0.0.8 and h3-quinn 0.0.10. The protocol
 adds bounded frame parsing, incremental unknown-frame skipping,
 connection availability checks, and upload cancellation notification. The Quinn
 adapter owns receive streams during pending reads. All local crates retain
 upstream licenses and revision metadata and are committed with htrio.
 
-The transport is vendored as `htrio-quinn` 0.11.19, `htrio-quinn-proto` 0.11.26,
-and `htrio-quinn-udp` 0.5.17. Each package records its exact upstream revision in
+The transport is vendored as `htrio-quinn` 0.11.20, `htrio-quinn-proto` 0.11.27,
+and `htrio-quinn-udp` 0.5.18. Each package records its exact upstream revision in
 `UPSTREAM.md`; all internal dependencies use sibling paths. Quinn exposes a
 cancellation-safe chunk polling method for the HTTP/3 adapter.
 
 The adapter's optional native DATAGRAM feature uses sibling `htrio-h3-datagram`
-0.0.4, derived from h3-datagram 0.0.2, to share the same protocol types. The
+0.0.6, derived from h3-datagram 0.0.2, to share the same protocol types. The
 client does not enable this extension.
 
 All maintained workspace crates require Rust 1.89. Their inherited versions

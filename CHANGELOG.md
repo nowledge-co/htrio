@@ -1,5 +1,47 @@
 # Changelog
 
+## 0.7.0 - 2026-12-14
+
+### Features
+
+- Add `Error::proxy_url()` to report redacted HTTP proxy URLs on proxy
+  connection failures, and add `ClientBuilder::tcp_linger()` to both async and
+  blocking clients. ([#61])
+- Add `Connection::ping()`, `RecvStream::set_window()`, and `RttEstimator`
+  re-exports in `htrio-quinn`. ([#61])
+
+### Fixes
+
+- Fix QUIC receive timestamping to capture fresh per-batch UDP timestamps
+  instead of reusing stale instants (preventing zero RTT samples and BBRv3
+  window collapse), buffer client pre-key packets, skip empty `STREAM` frames
+  on zero-byte writes, set the default `AckFrequencyConfig` reordering
+  threshold to `3`, and bound local CID collision retries. ([#56])
+- Harden HTTP/3 framing and header parsing: return `UnexpectedEnd` on truncated
+  `DATA` frames, drain buffered `DATA` under backpressure, enforce
+  connection-wide ignored-frame budgets with yielding, require `SETTINGS` first
+  on peer control streams, use fallible `HeaderMap` allocation, and reject
+  pseudo-headers appearing after regular fields. ([#56])
+
+### Performance
+
+- Cache the remaining byte count in `htrio-h3`'s `BufList` so `remaining()`
+  runs in O(1) instead of scanning queued chunks. ([#61])
+
+### Maintenance and dependencies
+
+- Migrate all seven workspace crates and the `fuzz` crate to Rust edition 2024;
+  the minimum supported Rust version remains 1.89. ([#58])
+- Require `hyper-util >= 0.1.22`, refresh `UPSTREAM.lock` reviewed upstream
+  heads, and update the workspace lockfile from yanked `serde` `1.0.229` to
+  `1.0.230`. ([#61])
+- Update GitHub Actions workflow pins (`actions/checkout`, `actions/cache`,
+  `taiki-e/install-action`). ([#35], [#59])
+- Bump all seven workspace crates so registry consumers receive the edition
+  2024 metadata, QUIC/HTTP/3 fixes, and new APIs: `htrio-quinn-udp` `0.5.18`,
+  `htrio-quinn-proto` `0.11.27`, `htrio-quinn` `0.11.20`, `htrio-h3` `0.0.12`,
+  `htrio-h3-datagram` `0.0.6`, `htrio-h3-quinn` `0.0.14`, and `htrio` `0.7.0`.
+
 ## 0.6.2 - 2026-12-07
 
 - Require `serde_json >= 1.0.157` to address RUSTSEC-2026-0649 and
@@ -255,6 +297,7 @@
 [#30]: https://github.com/nowledge-co/htrio/pull/30
 [#32]: https://github.com/nowledge-co/htrio/pull/32
 [#33]: https://github.com/nowledge-co/htrio/pull/33
+[#35]: https://github.com/nowledge-co/htrio/pull/35
 [#36]: https://github.com/nowledge-co/htrio/pull/36
 [#37]: https://github.com/nowledge-co/htrio/pull/37
 [#38]: https://github.com/nowledge-co/htrio/pull/38
@@ -264,6 +307,10 @@
 [#42]: https://github.com/nowledge-co/htrio/pull/42
 [#43]: https://github.com/nowledge-co/htrio/pull/43
 [#44]: https://github.com/nowledge-co/htrio/pull/44
+[#56]: https://github.com/nowledge-co/htrio/pull/56
+[#58]: https://github.com/nowledge-co/htrio/pull/58
+[#59]: https://github.com/nowledge-co/htrio/pull/59
+[#61]: https://github.com/nowledge-co/htrio/pull/61
 
 ## 0.1.0 - 2026-11-11
 
