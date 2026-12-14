@@ -569,4 +569,58 @@ async fn error_has_url() {
         .unwrap();
     let err = client.get(u).send().await.unwrap_err();
     assert_eq!(err.url().map(AsRef::as_ref), Some(u), "{err:?}");
+    assert!(err.proxy_url().is_none());
+}
+
+#[cfg(feature = "__tls")]
+#[tokio::test]
+async fn proxy_dns_error_includes_proxy_endpoint() {
+    struct FailingResolver;
+    impl htrio::dns::Resolve for FailingResolver {
+        fn resolve(&self, _: htrio::dns::Name) -> htrio::dns::Resolving {
+            Box::pin(std::future::ready(Err("fixture DNS failure".into())))
+        }
+    }
+
+    let client = htrio::Client::builder()
+        .proxy(htrio::Proxy::https("http://user:secret@proxy.invalid:8080").unwrap())
+        .dns_resolver(std::sync::Arc::new(FailingResolver))
+        .build()
+        .unwrap();
+
+    let destination = "https://example.org/";
+    let err = client.get(destination).send().await.unwrap_err();
+    assert!(err.is_connect());
+    assert_eq!(err.url().unwrap().as_str(), destination);
+    assert_eq!(
+        err.proxy_url().unwrap().as_str(),
+        "http://proxy.invalid:8080/"
+    );
+
+    let causes = support::error::inspect(err);
+    let expected = [
+        "failed to connect to proxy (http://proxy.invalid:8080/)",
+        "dns error",
+    ];
+    assert!(
+        causes.windows(expected.len()).any(|pair| pair == expected),
+        "{causes:?}"
+    );
+}
+
+#[tokio::test]
+async fn tcp_linger_configuration_sends_request() {
+    let server = server::http(move |_req| async { http::Response::default() });
+    let client = htrio::Client::builder()
+        .no_proxy()
+        .tcp_linger(std::time::Duration::from_secs(0))
+        .build()
+        .unwrap();
+
+    let res = client
+        .get(format!("http://{}/", server.addr()))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(res.status(), htrio::StatusCode::OK);
 }

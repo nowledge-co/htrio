@@ -32,5 +32,6 @@ Git/path consumers. Changes are maintained and pushed with htrio.
   control pacing rate and GSO send quantum.
 - Buffer up to 4 client packets arriving before their encryption keys, skip
   empty `STREAM` frames on zero-byte writes, default `AckFrequencyConfig`
-  `reordering_threshold` to 3 (matching `packet_threshold`), and bound local
-  connection ID collision retries with graceful `CidsExhausted` handling.
+  `reordering_threshold` to 3 (matching `packet_threshold`), bound local
+  connection ID collision retries with graceful `CidsExhausted` handling, and
+  support per-stream receive window overrides via `RecvStream::set_window`.

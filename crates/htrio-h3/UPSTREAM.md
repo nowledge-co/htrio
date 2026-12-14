@@ -46,4 +46,5 @@ connection while request resolver futures await encoder instructions.
   polling the transport for backpressure, enforce connection-wide ignored-frame
   budgets and cooperative yielding, require SETTINGS as the first control-stream
   frame before skipping unknown frames, use fallible `HeaderMap` capacity
-  operations, and reject pseudo-headers after regular header fields.
+  operations, reject pseudo-headers after regular header fields, and cache the
+  remaining byte count in `BufList`.

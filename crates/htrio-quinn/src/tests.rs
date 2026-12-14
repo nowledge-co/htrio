@@ -919,6 +919,31 @@ async fn two_datagram_readers() {
 }
 
 #[tokio::test]
+async fn ping_reaches_peer() {
+    let _guard = subscribe();
+    let endpoint = endpoint();
+
+    let (client, server) = tokio::join!(
+        endpoint
+            .connect(endpoint.local_addr().unwrap(), "localhost")
+            .unwrap(),
+        async { endpoint.accept().await.unwrap().await }
+    );
+    let client = client.unwrap();
+    let server = server.unwrap();
+
+    let before = server.stats().frame_rx.ping;
+    client.ping();
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while server.stats().frame_rx.ping == before {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("peer received no PING");
+}
+
+#[tokio::test]
 async fn multiple_conns_with_zero_length_cids() {
     let _guard = subscribe();
     let mut factory = EndpointFactory::new();

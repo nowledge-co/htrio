@@ -25,3 +25,5 @@ Git/path consumers. Changes are maintained and pushed with htrio.
   continue delivering complete GRO trains.
 - Stamp each received UDP batch with its own `runtime.now()` receive time so
   concurrent sends cannot produce stale timestamps and zero RTT samples.
+- Expose `Connection::ping`, `RecvStream::set_window`, and re-export
+  `RttEstimator`.
