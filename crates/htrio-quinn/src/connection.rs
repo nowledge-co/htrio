@@ -608,6 +608,15 @@ impl Connection {
         self.0.stable_id()
     }
 
+    /// Ping the remote endpoint
+    ///
+    /// Causes an ACK-eliciting packet to be transmitted, which restarts the peer's idle timer.
+    pub fn ping(&self) {
+        let mut state = self.0.state.lock("ping");
+        state.inner.ping();
+        state.wake();
+    }
+
     /// Update scheduling for an existing send stream without owning its writer.
     pub fn set_stream_priority(
         &self,
