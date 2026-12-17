@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.7.1 - 2026-12-17
+
+- Skip truncated UDP control messages on Unix and Windows before reading
+  their payloads. ([#66])
+- Wake blocked QUIC stream openers when peer transport parameters grant
+  stream credit. ([#66])
+
 ## 0.7.0 - 2026-12-14
 
 ### Features
@@ -311,6 +318,7 @@
 [#58]: https://github.com/nowledge-co/htrio/pull/58
 [#59]: https://github.com/nowledge-co/htrio/pull/59
 [#61]: https://github.com/nowledge-co/htrio/pull/61
+[#66]: https://github.com/nowledge-co/htrio/pull/66
 
 ## 0.1.0 - 2026-11-11
 
