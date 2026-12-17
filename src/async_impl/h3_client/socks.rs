@@ -78,13 +78,56 @@ impl Target {
     }
 }
 
-#[derive(Debug)]
+struct SendBuffer {
+    packet: Vec<u8>,
+    header_len: usize,
+}
+
+impl SendBuffer {
+    fn new(target: &Target) -> io::Result<Self> {
+        let mut packet = vec![0, 0, 0];
+        target.encode(&mut packet)?;
+        Ok(Self {
+            header_len: packet.len(),
+            packet,
+        })
+    }
+
+    fn send(
+        &mut self,
+        payload: &[u8],
+        send: impl FnOnce(&[u8]) -> io::Result<usize>,
+    ) -> io::Result<()> {
+        self.packet.truncate(self.header_len);
+        self.packet.extend_from_slice(payload);
+        let expected = self.packet.len();
+        let sent = send(&self.packet);
+        self.packet.truncate(self.header_len);
+        if self.packet.capacity() > 4096 {
+            self.packet.shrink_to_fit();
+        }
+        if sent? != expected {
+            return Err(io::ErrorKind::WriteZero.into());
+        }
+        Ok(())
+    }
+}
+
+impl std::fmt::Debug for SocksSocket {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SocksSocket")
+            .field("peer", &self.peer)
+            .finish_non_exhaustive()
+    }
+}
+
 pub(super) struct SocksSocket {
     io: UdpSocket,
     control: TcpStream,
     target: Target,
     peer: SocketAddr,
     receive_buffer: Mutex<Vec<u8>>,
+    send_buffer: Mutex<SendBuffer>,
 }
 
 impl SocksSocket {
@@ -198,6 +241,7 @@ impl SocksSocket {
             Arc::new(Self {
                 io,
                 control,
+                send_buffer: Mutex::new(SendBuffer::new(&target)?),
                 target,
                 peer,
                 receive_buffer: Mutex::new(vec![0; 65_535]),
@@ -334,15 +378,10 @@ impl AsyncUdpSocket for SocksSocket {
                 "invalid SOCKS5 QUIC datagram destination or segmentation",
             ));
         }
-        let mut packet = Vec::with_capacity(transmit.contents.len() + 32);
-        packet.extend_from_slice(&[0, 0, 0]);
-        self.target.encode(&mut packet)?;
-        packet.extend_from_slice(transmit.contents);
-        let sent = self.io.try_send(&packet)?;
-        if sent != packet.len() {
-            return Err(io::ErrorKind::WriteZero.into());
-        }
-        Ok(())
+        self.send_buffer
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .send(transmit.contents, |packet| self.io.try_send(packet))
     }
 
     fn poll_recv(
@@ -419,6 +458,28 @@ impl UdpPoller for SocksPoller {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn retry_does_not_append_stale_payload() {
+        let target = Target::Domain("example.com".into(), 443);
+        let mut buf = SendBuffer::new(&target).unwrap();
+        let err = buf
+            .send(&[42; 1300], |_| Err(io::ErrorKind::WouldBlock.into()))
+            .unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::WouldBlock);
+        let ptr = buf.packet.as_ptr();
+        buf.send(b"next", |packet| {
+            assert_eq!(packet.as_ptr(), ptr);
+            assert_eq!(decode_packet(packet), Some((target, &b"next"[..])));
+            Ok(packet.len())
+        })
+        .unwrap();
+        assert_eq!(
+            buf.send(&[0; 8192], |_| Ok(1)).unwrap_err().kind(),
+            io::ErrorKind::WriteZero
+        );
+        assert!(buf.packet.capacity() <= 4096);
+    }
 
     #[test]
     fn packet_codecs_preserve_addresses_and_reject_fragments() {

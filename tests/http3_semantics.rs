@@ -509,6 +509,11 @@ async fn preconnect_rebind_and_network_change_preserve_protocol_boundaries() {
     assert_eq!(client.http3_pool_stats().available, 1);
     let response = client.get(server.url("/first")).send().await.unwrap();
     assert_eq!(response.remote_addr(), Some(server.address));
+    let leaf = response
+        .extensions()
+        .get::<htrio::tls::TlsInfo>()
+        .unwrap()
+        .clone();
     assert!(
         response
             .extensions()
@@ -543,6 +548,11 @@ async fn preconnect_rebind_and_network_change_preserve_protocol_boundaries() {
     .unwrap()
     .unwrap();
     let response = client.get(server.url("/migrated")).send().await.unwrap();
+    let reused = response.extensions().get::<htrio::tls::TlsInfo>().unwrap();
+    assert!(std::ptr::eq(
+        leaf.peer_certificate().unwrap(),
+        reused.peer_certificate().unwrap()
+    ));
     assert!(
         response
             .extensions()

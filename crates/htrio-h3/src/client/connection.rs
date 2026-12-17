@@ -296,12 +296,10 @@ where
         }
 
         let mut block = BytesMut::new();
-        let sensitive = headers.is_sensitive();
         let mem_size = match self.conn_state.qpack.encode(
             stream.send_id().into_inner(),
             &mut block,
             headers,
-            sensitive,
             self.settings().max_field_section_size,
         ) {
             Ok(mem_size) => mem_size,
@@ -346,11 +344,9 @@ where
                     .with_max_frame_size(self.max_frame_size),
                 self.max_field_section_size,
                 self.conn_state.clone(),
-                self.send_grease_frame,
+                self.send_grease_frame && self.conn_state.claim_client_grease(),
             ),
         };
-        // send the grease frame only once
-        self.send_grease_frame = false;
         Ok(request_stream)
     }
 }

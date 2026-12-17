@@ -46,6 +46,7 @@ impl std::fmt::Display for EncoderError {
 }
 
 pub struct Encoder {
+    scratch: Vec<u8>,
     table: DynamicTable,
     max_capacity: usize,
 }
@@ -84,7 +85,7 @@ impl Encoder {
         H: AsRef<HeaderField>,
     {
         let mut required_ref = 0;
-        let mut block_buf = Vec::new();
+        let mut block_buf = std::mem::take(&mut self.scratch);
         let mut encoder = self.table.encoder(stream_id);
 
         for field in fields {
@@ -104,6 +105,12 @@ impl Encoder {
         .encode(block);
         block.put(block_buf.as_slice());
 
+        // Only dynamic, non-sensitive sections use this connection-local buffer.
+        // Discard outliers and partial encodings on error.
+        if block_buf.capacity() <= 16 * 1024 {
+            block_buf.clear();
+            self.scratch = block_buf;
+        }
         encoder.commit(required_ref);
 
         Ok(required_ref)
@@ -199,40 +206,34 @@ impl Default for Encoder {
     fn default() -> Self {
         Self {
             table: DynamicTable::new(),
+            scratch: Vec::new(),
             max_capacity: 0,
         }
     }
 }
 
-pub fn encode_stateless<W, T, H>(block: &mut W, fields: T) -> Result<u64, EncoderError>
-where
-    W: BufMut,
-    T: IntoIterator<Item = H>,
-    H: AsRef<HeaderField>,
-{
-    let mut size = 0;
-
+pub fn encode_stateless<W: BufMut>(
+    block: &mut W,
+    headers: &crate::proto::headers::Header,
+) -> Result<(), EncoderError> {
     HeaderPrefix::new(0, 0, 0, 0).encode(block);
-    for field in fields {
-        let field = field.as_ref();
-
-        if let Some(index) = StaticTable::find(field) {
+    for (name, value) in headers.borrowed_fields() {
+        if let Some(index) = StaticTable::find_parts(name, value) {
             Indexed::Static(index).encode(block);
-        } else if let Some(index) = StaticTable::find_name(&field.name) {
-            LiteralWithNameRef::new_static(index, field.value.clone()).encode(block)?;
+        } else if let Some(index) = StaticTable::find_name(name) {
+            LiteralWithNameRef::encode_static(index, value, block)?;
         } else {
-            Literal::new(field.name.clone(), field.value.clone()).encode(block)?;
+            Literal::encode_parts(name, value, block)?;
         }
-
-        size += field.mem_size() as u64;
     }
-    Ok(size)
+    Ok(())
 }
 
 #[cfg(test)]
 impl From<DynamicTable> for Encoder {
     fn from(table: DynamicTable) -> Encoder {
         Encoder {
+            scratch: Vec::new(),
             max_capacity: table.max_mem_size(),
             table,
         }
@@ -353,6 +354,27 @@ mod tests {
         let mut read_block = Cursor::new(&mut block);
         let mut read_encoder = Cursor::new(&mut encoder);
         check(&mut read_block, &mut read_encoder);
+    }
+
+    #[test]
+    fn scratch_is_reused_but_large_sections_are_released() {
+        let mut encoder = Encoder::default();
+        let field = HeaderField::new(":method", "GET");
+        let mut block = Vec::new();
+        let mut wire = Vec::new();
+        encoder.encode(0, &mut block, &mut wire, [&field]).unwrap();
+        let ptr = encoder.scratch.as_ptr();
+        assert!(encoder.scratch.capacity() > 0);
+        let expected = block.clone();
+        block.clear();
+        encoder.encode(4, &mut block, &mut wire, [&field]).unwrap();
+        assert_eq!(encoder.scratch.as_ptr(), ptr);
+        assert_eq!(block, expected);
+        block.clear();
+        encoder
+            .encode(8, &mut block, &mut wire, std::iter::repeat_n(&field, 16385))
+            .unwrap();
+        assert_eq!(encoder.scratch.capacity(), 0);
     }
 
     #[test]

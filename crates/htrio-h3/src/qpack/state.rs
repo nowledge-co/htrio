@@ -1,8 +1,9 @@
 use super::{
-    Decoded, DecoderError, EncoderError, HeaderField,
+    Decoded, DecoderError, EncoderError,
     decoder::{self, Decoder},
     encoder::Encoder,
 };
+use crate::proto::headers::Header;
 use bytes::{Buf, Bytes, BytesMut};
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
@@ -99,15 +100,19 @@ impl State {
         &self,
         id: u64,
         block: &mut BytesMut,
-        fields: impl IntoIterator<Item = HeaderField>,
-        sensitive: bool,
+        fields: Header,
         limit: u64,
     ) -> Result<u64, EncoderError> {
-        let fields = fields.into_iter().collect::<Vec<_>>();
-        let size: u64 = fields.iter().map(|field| field.mem_size() as u64).sum();
+        let size: u64 = fields
+            .borrowed_fields()
+            .map(|(name, value)| {
+                (name.len() + value.len() + super::field::ESTIMATED_OVERHEAD_BYTES) as u64
+            })
+            .sum();
         if size > limit {
             return Ok(size);
         }
+        let sensitive = fields.is_sensitive();
         let mut state = self.0.lock().unwrap();
         if sensitive
             || !state.configured
@@ -115,7 +120,9 @@ impl State {
             || state.encoder_wire.len() >= QUEUE_LIMIT / 2
             || state.encoder.tracked_sections() >= 256
         {
-            return super::encode_stateless(block, fields);
+            drop(state);
+            super::encode_stateless(block, &fields)?;
+            return Ok(size);
         }
         let mut wire = BytesMut::new();
         state.encoder.encode(id, block, &mut wire, fields)?;
@@ -235,6 +242,51 @@ impl Drop for DecodeGuard {
 mod tests {
     use super::*;
     use futures_util::task::noop_waker;
+    fn section(name: &'static str, value: &str) -> Header {
+        let mut fields = http::HeaderMap::new();
+        fields.insert(name, value.parse().unwrap());
+        Header::trailer(fields)
+    }
+
+    #[test]
+    fn stateless_fields_preserve_order_duplicates_and_size_limit() {
+        let mut fields = http::HeaderMap::new();
+        fields.append("x-test", "first".parse().unwrap());
+        fields.append("x-test", "second".parse().unwrap());
+        fields.insert("content-type", "application/json".parse().unwrap());
+        fields.insert("authorization", "secret".parse().unwrap());
+        let request = Header::request(
+            http::Method::POST,
+            "https://example.org/path?q=1".parse().unwrap(),
+            fields.clone(),
+            http::Extensions::new(),
+        )
+        .unwrap();
+        for headers in [
+            request,
+            Header::response(http::StatusCode::OK, fields.clone()),
+            Header::trailer(fields),
+        ] {
+            let expected: Vec<_> = headers.clone().into_iter().collect();
+            let size = expected.iter().map(|f| f.mem_size() as u64).sum::<u64>();
+            let (state, _) = pair();
+            let mut block = BytesMut::new();
+            assert_eq!(
+                state
+                    .encode(0, &mut block, headers.clone(), size - 1)
+                    .unwrap(),
+                size
+            );
+            assert!(block.is_empty());
+            assert_eq!(state.encode(0, &mut block, headers, size).unwrap(), size);
+            assert_eq!(
+                decoder::decode_stateless(&mut block, size).unwrap().fields,
+                expected
+            );
+            assert_eq!(state.stats().encoded_inserts, 0);
+        }
+    }
+
     fn pair() -> (State, State) {
         let encoder = State::default();
         let decoder = State::default();
@@ -254,13 +306,7 @@ mod tests {
             let value = format!("value-{index}");
             let mut block = BytesMut::new();
             encoder
-                .encode(
-                    id,
-                    &mut block,
-                    [HeaderField::new("x-test", value.as_bytes())],
-                    false,
-                    4096,
-                )
+                .encode(id, &mut block, section("x-test", &value), 4096)
                 .unwrap();
             let encoded = block.freeze();
             assert!(
@@ -292,13 +338,7 @@ mod tests {
         let (encoder, decoder) = pair();
         let mut block = BytesMut::new();
         encoder
-            .encode(
-                0,
-                &mut block,
-                [HeaderField::new("x-test", "long-value")],
-                false,
-                4096,
-            )
+            .encode(0, &mut block, section("x-test", "long-value"), 4096)
             .unwrap();
         let encoded = block.freeze();
         let waker = noop_waker();
@@ -328,26 +368,14 @@ mod tests {
         let (encoder, decoder) = pair();
         let mut block = BytesMut::new();
         encoder
-            .encode(
-                0,
-                &mut block,
-                [HeaderField::new("authorization", "secret")],
-                true,
-                4096,
-            )
+            .encode(0, &mut block, section("authorization", "secret"), 4096)
             .unwrap();
         assert_eq!(encoder.stats().encoded_inserts, 0);
         let mut wire = BytesMut::from(encoder.take_wire(true).as_ref());
         decoder.encoder_recv(&mut wire).unwrap();
         let mut block = BytesMut::new();
         encoder
-            .encode(
-                4,
-                &mut block,
-                [HeaderField::new("x-test", "value")],
-                false,
-                4096,
-            )
+            .encode(4, &mut block, section("x-test", "value"), 4096)
             .unwrap();
         let mut wire = BytesMut::from(encoder.take_wire(true).as_ref());
         decoder.encoder_recv(&mut wire).unwrap();
@@ -363,13 +391,7 @@ mod tests {
         for index in 0..1024 {
             let mut block = BytesMut::new();
             encoder
-                .encode(
-                    8 + index * 4,
-                    &mut block,
-                    [HeaderField::new("x-test", "value")],
-                    false,
-                    4096,
-                )
+                .encode(8 + index * 4, &mut block, section("x-test", "value"), 4096)
                 .unwrap();
         }
         assert!(encoder.0.lock().unwrap().encoder.tracked_sections() <= 256);

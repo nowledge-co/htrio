@@ -796,13 +796,19 @@ impl ServerCertVerifier for IgnoreHostname {
 /// Made available to clients on responses when `tls_info` is set.
 #[derive(Clone)]
 pub struct TlsInfo {
-    pub(crate) peer_certificate: Option<Vec<u8>>,
+    peer_certificate: Option<bytes::Bytes>,
 }
 
 impl TlsInfo {
+    pub(crate) fn new(peer_certificate: Option<Vec<u8>>) -> Self {
+        Self {
+            peer_certificate: peer_certificate.map(Into::into),
+        }
+    }
+
     /// Get the DER encoded leaf certificate of the peer.
     pub fn peer_certificate(&self) -> Option<&[u8]> {
-        self.peer_certificate.as_ref().map(|der| &der[..])
+        self.peer_certificate.as_deref()
     }
 }
 
