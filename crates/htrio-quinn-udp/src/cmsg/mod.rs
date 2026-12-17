@@ -82,13 +82,14 @@ impl<M: MsgHdr> Drop for Encoder<'_, M> {
 
 /// # Safety
 ///
-/// `cmsg` must refer to a native cmsg containing a payload of type `T`
-pub(crate) unsafe fn decode<T: Copy, C: CMsgHdr>(cmsg: &impl CMsgHdr) -> T {
-    unsafe {
-        assert!(mem::align_of::<T>() <= mem::align_of::<C>());
-        debug_assert_eq!(cmsg.len(), C::cmsg_len(mem::size_of::<T>()));
-        ptr::read(cmsg.cmsg_data() as *const T)
+/// Unless truncated, the native control message must contain a payload of type `T`.
+pub(crate) unsafe fn decode<T: Copy, C: CMsgHdr>(cmsg: &C) -> Option<T> {
+    // The kernel can truncate the last message when the control buffer fills up.
+    if cmsg.len() < C::cmsg_len(mem::size_of::<T>()) {
+        return None;
     }
+    // The native header alignment may be weaker than the payload alignment.
+    Some(unsafe { ptr::read_unaligned(cmsg.cmsg_data().cast::<T>()) })
 }
 
 pub(crate) struct Iter<'a, M: MsgHdr> {
@@ -160,4 +161,21 @@ pub(crate) trait CMsgHdr {
     fn set(&mut self, level: c_int, ty: c_int, len: usize);
 
     fn len(&self) -> usize;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[cfg(unix)]
+    use libc::cmsghdr as Header;
+    #[cfg(windows)]
+    use windows_sys::Win32::Networking::WinSock::CMSGHDR as Header;
+
+    #[test]
+    fn truncated_control_message_is_skipped() {
+        // A zeroed native header is valid and contains no payload.
+        let mut header: Header = unsafe { mem::zeroed() };
+        header.set(0, 0, Header::cmsg_len(3));
+        assert_eq!(unsafe { decode::<u32, _>(&header) }, None);
+    }
 }
