@@ -344,11 +344,9 @@ where
                     .with_max_frame_size(self.max_frame_size),
                 self.max_field_section_size,
                 self.conn_state.clone(),
-                self.send_grease_frame,
+                self.send_grease_frame && self.conn_state.claim_client_grease(),
             ),
         };
-        // send the grease frame only once
-        self.send_grease_frame = false;
         Ok(request_stream)
     }
 }

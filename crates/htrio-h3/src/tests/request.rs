@@ -26,6 +26,49 @@ use super::h3_quinn;
 use super::{Pair, init_tracing};
 
 #[tokio::test]
+async fn cloned_senders_share_one_grease_frame() {
+    for enabled in [true, false] {
+        let mut pair = Pair::default();
+        let endpoint = pair.server_inner();
+        let client = async {
+            let (driver, sender) = client::builder()
+                .send_grease(enabled)
+                .build::<_, _, Bytes>(pair.client().await)
+                .await
+                .unwrap();
+            for mut handle in [sender.clone(), sender.clone()] {
+                let mut stream = handle
+                    .send_request(Request::get("https://localhost/").body(()).unwrap())
+                    .await
+                    .unwrap();
+                stream.finish().await.unwrap();
+            }
+            // Keep the connection alive until both streams reach the peer.
+            (driver, sender)
+        };
+        let server = async {
+            let connection = endpoint.accept().await.unwrap().await.unwrap();
+            for first in [true, false] {
+                let (_send, mut recv) = connection.accept_bi().await.unwrap();
+                let wire = recv.read_to_end(4096).await.unwrap();
+                let mut data = wire.as_slice();
+                assert_matches!(Frame::decode(&mut data), Ok(Frame::Headers(_)));
+                if enabled && first {
+                    assert_matches!(
+                        Frame::decode(&mut data),
+                        Err(frame::FrameError::UnknownFrame { len: 6, .. })
+                    );
+                    assert_eq!(data, b"grease");
+                } else {
+                    assert!(data.is_empty());
+                }
+            }
+        };
+        tokio::join!(client, server);
+    }
+}
+
+#[tokio::test]
 async fn get() {
     init_tracing();
     let mut pair = Pair::default();

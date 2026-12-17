@@ -26,6 +26,7 @@ pub struct SharedState {
     closing: AtomicBool,
     /// Waker for the connection
     waker: AtomicWaker,
+    client_grease_claimed: AtomicBool,
     ignored_frames: Mutex<Option<IgnoredFrames>>,
 }
 
@@ -40,6 +41,7 @@ impl Default for SharedState {
             connection_error: OnceLock::new(),
             closing: AtomicBool::new(false),
             waker: AtomicWaker::new(),
+            client_grease_claimed: AtomicBool::new(false),
             ignored_frames: Mutex::new(None),
         }
     }
@@ -53,6 +55,12 @@ struct IgnoredFrames {
 }
 
 impl SharedState {
+    /// Cloned request senders share one GREASE frame per connection.
+    pub(crate) fn claim_client_grease(&self) -> bool {
+        use std::sync::atomic::Ordering::Relaxed;
+        !self.client_grease_claimed.load(Relaxed) && !self.client_grease_claimed.swap(true, Relaxed)
+    }
+
     /// Charge the advertised payload when its header arrives, across all frame streams.
     /// Counting frames also limits the cost of processing empty frames.
     pub(crate) fn allow_ignored_frame(&self, len: u64) -> bool {
