@@ -274,6 +274,15 @@ pub enum LiteralWithNameRef {
 }
 
 impl LiteralWithNameRef {
+    pub(super) fn encode_static<W: BufMut>(
+        index: usize,
+        value: &[u8],
+        buf: &mut W,
+    ) -> Result<(), prefix_string::Error> {
+        prefix_int::encode(4, 0b0101, index as u64, buf);
+        prefix_string::encode(8, 0, value, buf)
+    }
+
     pub fn new_static<T: Into<Vec<u8>>>(index: usize, value: T) -> Self {
         LiteralWithNameRef::Static {
             index,
@@ -321,8 +330,7 @@ impl LiteralWithNameRef {
     pub fn encode<W: BufMut>(&self, buf: &mut W) -> Result<(), prefix_string::Error> {
         match self {
             LiteralWithNameRef::Static { index, value } => {
-                prefix_int::encode(4, 0b0101, *index as u64, buf);
-                prefix_string::encode(8, 0, value, buf)?;
+                Self::encode_static(*index, value, buf)?;
             }
             LiteralWithNameRef::Dynamic { index, value } => {
                 prefix_int::encode(4, 0b0100, *index as u64, buf);
@@ -399,8 +407,16 @@ impl Literal {
     }
 
     pub fn encode<W: BufMut>(&self, buf: &mut W) -> Result<(), prefix_string::Error> {
-        prefix_string::encode(4, 0b0010, &self.name, buf)?;
-        prefix_string::encode(8, 0, &self.value, buf)?;
+        Self::encode_parts(&self.name, &self.value, buf)
+    }
+
+    pub(super) fn encode_parts<W: BufMut>(
+        name: &[u8],
+        value: &[u8],
+        buf: &mut W,
+    ) -> Result<(), prefix_string::Error> {
+        prefix_string::encode(4, 0b0010, name, buf)?;
+        prefix_string::encode(8, 0, value, buf)?;
         Ok(())
     }
 }

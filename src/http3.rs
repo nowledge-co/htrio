@@ -37,7 +37,7 @@ pub struct ConnectionInfo {
     pub(crate) sender: h3::client::SendRequest<h3_quinn::OpenStreams, bytes::Bytes>,
     pub(crate) direct: bool,
     pub(crate) connect_time: Duration,
-    pub(crate) tls_info: bool,
+    pub(crate) tls_info: Option<std::sync::Arc<std::sync::OnceLock<crate::tls::TlsInfo>>>,
     pub(crate) coalesced: bool,
     pub(crate) early: crate::async_impl::h3_client::session::EarlyData,
     pub(crate) early_data_used: bool,

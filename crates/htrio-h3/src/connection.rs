@@ -1247,7 +1247,6 @@ where
         let mut block = BytesMut::new();
 
         let headers = Header::trailer(trailers);
-        let sensitive = headers.is_sensitive();
         let mem_size = self
             .conn_state
             .qpack
@@ -1255,7 +1254,6 @@ where
                 self.stream.send_id().into_inner(),
                 &mut block,
                 headers,
-                sensitive,
                 self.settings().max_field_section_size,
             )
             .map_err(|error| {

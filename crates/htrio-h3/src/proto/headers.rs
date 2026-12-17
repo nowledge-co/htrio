@@ -22,6 +22,27 @@ pub struct Header {
 
 #[allow(clippy::len_without_is_empty)]
 impl Header {
+    /// Keep pseudo-fields in the same wire order as HeaderIter.
+    pub(crate) fn borrowed_fields(&self) -> impl Iterator<Item = (&[u8], &[u8])> {
+        let p = &self.pseudo;
+        let pseudo: [(&[u8], Option<&str>); 6] = [
+            (b":method", p.method.as_ref().map(Method::as_str)),
+            (b":scheme", p.scheme.as_ref().map(Scheme::as_str)),
+            (b":authority", p.authority.as_ref().map(Authority::as_str)),
+            (b":path", p.path.as_ref().map(PathAndQuery::as_str)),
+            (b":status", p.status.as_ref().map(StatusCode::as_str)),
+            (b":protocol", p.protocol.as_ref().map(Protocol::as_str)),
+        ];
+        pseudo
+            .into_iter()
+            .filter_map(|(name, value)| value.map(|v| (name, v.as_bytes())))
+            .chain(
+                self.fields
+                    .iter()
+                    .map(|(name, value)| (name.as_str().as_bytes(), value.as_bytes())),
+            )
+    }
+
     pub(crate) fn is_sensitive(&self) -> bool {
         self.fields.iter().any(|(name, value)| {
             value.is_sensitive()

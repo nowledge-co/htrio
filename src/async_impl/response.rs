@@ -175,8 +175,7 @@ impl Response {
         #[cfg(not(feature = "charset"))]
         {
             let full = self.bytes().await?;
-            let text = String::from_utf8_lossy(&full);
-            Ok(text.into_owned())
+            Ok(utf8_text(full))
         }
     }
 
@@ -225,6 +224,10 @@ impl Response {
 
         let full = self.bytes().await?;
 
+        // BOM sniffing can override even an explicit UTF-8 label.
+        if encoding == UTF_8 && Encoding::for_bom(&full).is_none() {
+            return Ok(utf8_text(full));
+        }
         let (text, _, _) = encoding.decode(&full);
         Ok(text.into_owned())
     }
@@ -494,8 +497,42 @@ impl From<Response> for http::Response<Body> {
     }
 }
 
+fn utf8_text(bytes: Bytes) -> String {
+    // Bytes transfers unique allocations and copies shared or static slices.
+    let mut data = Vec::from(bytes);
+    if data.capacity() > data.len().saturating_mul(2).max(4096) {
+        data.shrink_to_fit();
+    }
+    match String::from_utf8(data) {
+        Ok(text) => text,
+        Err(err) => String::from_utf8_lossy(err.as_bytes()).into_owned(),
+    }
+}
+
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn utf8_ownership_and_lossy_fallback() {
+        let data = bytes::Bytes::from(vec![b'x'; 1024]);
+        let ptr = data.as_ptr();
+        let text = super::utf8_text(data);
+        assert_eq!(text.as_ptr(), ptr);
+        let shared = bytes::Bytes::from(vec![b'a', 0xff, b'b']);
+        assert_eq!(super::utf8_text(shared.clone()), "a\u{fffd}b");
+        assert_eq!(shared[..], [b'a', 0xff, b'b']);
+        let tiny = bytes::Bytes::from(vec![b'a'; 65536]).slice(0..1);
+        assert!(super::utf8_text(tiny).capacity() <= 4096);
+    }
+
+    #[cfg(feature = "charset")]
+    #[tokio::test]
+    async fn bom_overrides_utf8_label() {
+        for bytes in [b"\xff\xfeA\0".as_slice(), b"\xef\xbb\xbfA"] {
+            let res = Response::from(Builder::new().body(bytes).unwrap());
+            assert_eq!(res.text().await.unwrap(), "A");
+        }
+    }
+
     use super::Response;
     use crate::ResponseBuilderExt;
     use http::response::Builder;

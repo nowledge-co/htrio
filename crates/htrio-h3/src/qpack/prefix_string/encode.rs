@@ -384,7 +384,7 @@ pub trait HpackStringEncode {
     fn hpack_encode(&self) -> Result<Vec<u8>, Error>;
 }
 
-impl HpackStringEncode for Vec<u8> {
+impl HpackStringEncode for [u8] {
     fn hpack_encode(&self) -> Result<Vec<u8>, Error> {
         let mut encoder = HuffmanEncoder::new();
         for code in self {

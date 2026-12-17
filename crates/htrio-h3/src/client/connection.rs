@@ -296,12 +296,10 @@ where
         }
 
         let mut block = BytesMut::new();
-        let sensitive = headers.is_sensitive();
         let mem_size = match self.conn_state.qpack.encode(
             stream.send_id().into_inner(),
             &mut block,
             headers,
-            sensitive,
             self.settings().max_field_section_size,
         ) {
             Ok(mem_size) => mem_size,

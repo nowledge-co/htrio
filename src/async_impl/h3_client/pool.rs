@@ -475,7 +475,7 @@ impl PoolClient {
             sender: tx.clone(),
             direct,
             connect_time,
-            tls_info,
+            tls_info: tls_info.then(Default::default),
             coalesced: false,
             early,
             early_data_used: false,
@@ -707,14 +707,20 @@ impl PoolClient {
         info.reused = reused;
         response.extensions_mut().insert(info);
         response.extensions_mut().insert(priority);
-        if self.info.tls_info
-            && let Some(identity) = self.info.connection.peer_identity()
-            && let Ok(chain) =
-                identity.downcast::<Vec<rustls::pki_types::CertificateDer<'static>>>()
-        {
-            response.extensions_mut().insert(crate::tls::TlsInfo {
-                peer_certificate: chain.first().map(|certificate| certificate.to_vec()),
-            });
+        if let Some(cache) = &self.info.tls_info {
+            // A missing early identity must not mask the eventual handshake result.
+            if cache.get().is_none()
+                && let Some(identity) = self.info.connection.peer_identity()
+                && let Ok(chain) =
+                    identity.downcast::<Vec<rustls::pki_types::CertificateDer<'static>>>()
+            {
+                cache.get_or_init(|| {
+                    crate::tls::TlsInfo::new(chain.first().map(|cert| cert.to_vec()))
+                });
+            }
+            if let Some(info) = cache.get() {
+                response.extensions_mut().insert(info.clone());
+            }
         }
         let no_body = head_request || matches!(response.status().as_u16(), 204 | 205 | 304);
         let declared = content_length(response.headers())?;
