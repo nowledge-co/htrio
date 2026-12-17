@@ -76,6 +76,8 @@ pub struct StreamsState {
     /// Maximum number of locally-initiated streams that may be opened over the lifetime of the
     /// connection so far, per direction
     pub(super) max: [u64; 2],
+    /// An open was refused before the peer granted stream credit in this direction.
+    pub(super) open_blocked: [bool; 2],
     /// Maximum number of remotely-initiated streams that may be opened over the lifetime of the
     /// connection so far, per direction
     pub(super) max_remote: [u64; 2],
@@ -160,6 +162,7 @@ impl StreamsState {
             free_recv: Vec::new(),
             next: [0, 0],
             max: [0, 0],
+            open_blocked: [false; 2],
             max_remote: [max_remote_bi.into(), max_remote_uni.into()],
             sent_max_remote: [max_remote_bi.into(), max_remote_uni.into()],
             allocated_remote_count: [max_remote_bi.into(), max_remote_uni.into()],
@@ -203,6 +206,14 @@ impl StreamsState {
         self.initial_max_stream_data_bidi_remote = params.initial_max_stream_data_bidi_remote;
         self.max[Dir::Bi as usize] = params.initial_max_streams_bidi.into();
         self.max[Dir::Uni as usize] = params.initial_max_streams_uni.into();
+        // A server can try to open a 0.5-RTT stream before the ClientHello is complete.
+        for dir in Dir::iter() {
+            let i = dir as usize;
+            if self.open_blocked[i] && self.next[i] < self.max[i] {
+                self.open_blocked[i] = false;
+                self.events.push_back(StreamEvent::Available { dir });
+            }
+        }
         self.received_max_data(params.initial_max_data);
         for i in 0..self.max_remote[Dir::Bi as usize] {
             let id = StreamId::new(!self.side, Dir::Bi, i);
@@ -799,6 +810,7 @@ impl StreamsState {
         let current = &mut self.max[dir as usize];
         if count > *current {
             *current = count;
+            self.open_blocked[dir as usize] = false;
             self.events.push_back(StreamEvent::Available { dir });
         }
 
@@ -1089,6 +1101,56 @@ mod tests {
             (1024 * 1024u32).into(),
             (1024 * 1024u32).into(),
         )
+    }
+
+    #[test]
+    fn transport_params_wake_only_blocked_openers() {
+        for dir in Dir::iter() {
+            let mut server = make(Side::Server);
+            let open = |state: &mut StreamsState| {
+                Streams {
+                    state,
+                    conn_state: &ConnState::Established,
+                }
+                .open(dir)
+            };
+            assert!(open(&mut server).is_none());
+            server.set_params(&TransportParameters::default());
+            assert!(server.poll().is_none());
+
+            let params = TransportParameters {
+                initial_max_streams_uni: 1u32.into(),
+                initial_max_streams_bidi: 1u32.into(),
+                ..TransportParameters::default()
+            };
+            server.set_params(&params);
+            assert!(
+                matches!(server.poll(), Some(StreamEvent::Available { dir: ready }) if ready == dir)
+            );
+            server.set_params(&params);
+            assert!(server.poll().is_none());
+            assert!(open(&mut server).is_some());
+        }
+    }
+
+    #[test]
+    fn max_streams_clears_blocked_open_before_params() {
+        let mut server = make(Side::Server);
+        let mut streams = Streams {
+            state: &mut server,
+            conn_state: &ConnState::Established,
+        };
+        assert!(streams.open(Dir::Uni).is_none());
+        server.received_max_streams(Dir::Uni, 1).unwrap();
+        assert!(matches!(
+            server.poll(),
+            Some(StreamEvent::Available { dir: Dir::Uni })
+        ));
+        server.set_params(&TransportParameters {
+            initial_max_streams_uni: 1u32.into(),
+            ..TransportParameters::default()
+        });
+        assert!(server.poll().is_none());
     }
 
     #[test]

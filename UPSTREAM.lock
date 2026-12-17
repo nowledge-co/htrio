@@ -1,5 +1,5 @@
 # name|repository|tracked ref|last reviewed head|local provenance commit|provenance document
 reqwest|https://github.com/seanmonstar/reqwest.git|refs/heads/master|2d987b7920fd2b1bb8bc2e03888a8d5614e476e8|11489b34eda6d32b15ad4033e62beba2ee401350|UPSTREAM.md
-quinn|https://github.com/quinn-rs/quinn.git|refs/heads/main|d20d5fbe3b335d77533d07fc5aa62fba0369c62d|8192ed399a26a6e8f0aba43d10ec8badaa5b905e|crates/htrio-quinn-proto/UPSTREAM.md
+quinn|https://github.com/quinn-rs/quinn.git|refs/heads/main|c3adb7696933042c4c46b1cfc37a1817c284d243|8192ed399a26a6e8f0aba43d10ec8badaa5b905e|crates/htrio-quinn-proto/UPSTREAM.md
 h3|https://github.com/hyperium/h3.git|refs/heads/master|059daa9706a43fed7d2d940b5c64403d0a19eb03|22c1aa3f44d1463cd7644c8f654fffc9a6da305c|crates/htrio-h3/UPSTREAM.md
 bbr3|https://github.com/Glassyiris/quinn.git|refs/heads/main|88641c8308eeb393b29adf9dc96c11a2b8df451b|af9eca9926d6bb0faa3484854120bf2b00ad1e8d|crates/htrio-quinn-proto/UPSTREAM.md
