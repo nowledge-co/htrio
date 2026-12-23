@@ -28,6 +28,10 @@ and Sean McArthur's copyright are included unchanged.
 - Escape quoted multipart parameters and encode delimiters in extended field
   names, adapting reqwest
   [`7f44547c`](https://github.com/seanmonstar/reqwest/commit/7f44547c7ce1f7451e0435be78ffaaa9d29de3dd).
+- Disable proxy matching before constructing clients that use Unix sockets or
+  Windows named pipes so proxy credentials and custom headers cannot reach
+  local transports, adapting reqwest
+  [`963798d8`](https://github.com/seanmonstar/reqwest/commit/963798d8293fd3036017d015bdb264c868070a7a).
 - Implement SOCKS5 UDP ASSOCIATE with custom DNS routing, authenticated proxy
   configuration, and proxy-scoped connection pools.
 - Classify retries using typed protocol errors: HTTP/3 REQUEST_REJECTED and
