@@ -38,3 +38,6 @@ Git/path consumers. Changes are maintained and pushed with htrio.
 - Adapt Quinn [5b7fa3d5](https://github.com/quinn-rs/quinn/commit/5b7fa3d57b5c9a1ac7b199a48962c2ea637b1bab)
   to wake blocked stream openers when transport parameters grant credit. A
   per-direction flag suffices because this branch does not send STREAMS_BLOCKED.
+- Adapt Quinn [48ce7bba](https://github.com/quinn-rs/quinn/commit/48ce7bba367f15082a99c066cf911a4cc115b35f)
+  so receive-window growth pays outstanding shrink debt before granting new
+  connection-level flow-control credit.
