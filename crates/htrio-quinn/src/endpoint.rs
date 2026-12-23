@@ -297,8 +297,11 @@ impl Endpoint {
 
     /// Close all of this endpoint's connections immediately and cease accepting new connections.
     ///
+    /// Incoming connection attempts that have not yet been returned by [`accept()`] are refused.
+    ///
     /// See [`Connection::close()`] for details.
     ///
+    /// [`accept()`]: Endpoint::accept
     /// [`Connection::close()`]: crate::Connection::close
     pub fn close(&self, error_code: VarInt, reason: &[u8]) {
         let reason = Bytes::copy_from_slice(reason);
@@ -310,6 +313,9 @@ impl Endpoint {
                 error_code,
                 reason: reason.clone(),
             });
+        }
+        while let Some(incoming) = endpoint.recv_state.incoming.pop_front() {
+            endpoint.refuse(incoming);
         }
         self.inner.shared.incoming.notify_waiters();
     }
@@ -336,6 +342,11 @@ impl Endpoint {
             }
             .await;
         }
+    }
+
+    #[cfg(all(test, any(feature = "rustls-aws-lc-rs", feature = "rustls-ring")))]
+    pub(crate) fn incoming_len(&self) -> usize {
+        self.inner.state.lock().unwrap().recv_state.incoming.len()
     }
 }
 
@@ -451,10 +462,7 @@ impl EndpointInner {
 
     pub(crate) fn refuse(&self, incoming: proto::Incoming) {
         let mut state = self.state.lock().unwrap();
-        state.stats.refused_handshakes += 1;
-        let mut response_buffer = Vec::new();
-        let transmit = state.inner.refuse(incoming, &mut response_buffer);
-        respond(transmit, &response_buffer, &*state.socket);
+        state.refuse(incoming);
     }
 
     pub(crate) fn retry(&self, incoming: proto::Incoming) -> Result<(), proto::RetryError> {
@@ -497,6 +505,13 @@ pub(crate) struct Shared {
 }
 
 impl State {
+    fn refuse(&mut self, incoming: proto::Incoming) {
+        self.stats.refused_handshakes += 1;
+        let mut response_buffer = Vec::new();
+        let transmit = self.inner.refuse(incoming, &mut response_buffer);
+        respond(transmit, &response_buffer, &*self.socket);
+    }
+
     fn drive_recv(&mut self, cx: &mut Context) -> Result<bool, io::Error> {
         let get_time = || self.runtime.now();
         self.recv_state.recv_limiter.start_cycle(get_time);

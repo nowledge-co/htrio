@@ -27,3 +27,7 @@ Git/path consumers. Changes are maintained and pushed with htrio.
   concurrent sends cannot produce stale timestamps and zero RTT samples.
 - Expose `Connection::ping`, `RecvStream::set_window`, and re-export
   `RttEstimator`.
+- Adapt Quinn [3f9b5102](https://github.com/quinn-rs/quinn/commit/3f9b51029a7964b4dcf58aa195c9250ec58ab00b)
+  and [60ea3b53](https://github.com/quinn-rs/quinn/commit/60ea3b53078a9285d645ca65d677fa91da139061)
+  so closing an endpoint refuses queued incoming connection attempts before
+  waking acceptors.
