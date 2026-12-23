@@ -25,6 +25,9 @@ and Sean McArthur's copyright are included unchanged.
   and bound idle HTTP/3 pool entries.
 - Add local certificate/HTTP/QUIC tests and explicitly ignore external network
   tests. Preserve the upstream native regression suites.
+- Escape quoted multipart parameters and encode delimiters in extended field
+  names, adapting reqwest
+  [`7f44547c`](https://github.com/seanmonstar/reqwest/commit/7f44547c7ce1f7451e0435be78ffaaa9d29de3dd).
 - Implement SOCKS5 UDP ASSOCIATE with custom DNS routing, authenticated proxy
   configuration, and proxy-scoped connection pools.
 - Classify retries using typed protocol errors: HTTP/3 REQUEST_REJECTED and
