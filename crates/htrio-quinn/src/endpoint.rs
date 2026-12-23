@@ -755,11 +755,39 @@ impl std::ops::Deref for EndpointRef {
     }
 }
 
+// Keep a bounded set of small allocations per endpoint. A stream can hold
+// a split for arbitrarily long, so never wait for a slot or grow a busy one.
+#[derive(Default)]
+struct PacketBuffers {
+    slots: [Option<BytesMut>; 8],
+    next: usize,
+}
+
+impl PacketBuffers {
+    const SLOT_SIZE: usize = 2048;
+
+    fn copy_packet(&mut self, packet: &[u8]) -> BytesMut {
+        if packet.len() > Self::SLOT_SIZE || packet.is_empty() {
+            return packet.into();
+        }
+        let index = self.next;
+        self.next = (self.next + 1) % self.slots.len();
+        let slot =
+            self.slots[index].get_or_insert_with(|| BytesMut::with_capacity(Self::SLOT_SIZE));
+        if !slot.try_reclaim(packet.len()) {
+            return packet.into();
+        }
+        slot.extend_from_slice(packet);
+        slot.split()
+    }
+}
+
 /// State directly involved in handling incoming packets
 struct RecvState {
     incoming: VecDeque<proto::Incoming>,
     connections: ConnectionSet,
     recv_buf: Box<[u8]>,
+    packets: PacketBuffers,
     recv_limiter: WorkLimiter,
 }
 
@@ -784,6 +812,7 @@ impl RecvState {
             },
             incoming: VecDeque::new(),
             recv_buf: recv_buf.into(),
+            packets: PacketBuffers::default(),
             recv_limiter: WorkLimiter::new(RECV_TIME_BOUND),
         }
     }
@@ -815,7 +844,7 @@ impl RecvState {
                     let now = runtime.now();
                     self.recv_limiter.record_work(msgs);
                     for (meta, buf) in metas.iter().zip(iovs.iter()).take(msgs) {
-                        let mut data: BytesMut = buf[0..meta.len].into();
+                        let mut data = self.packets.copy_packet(&buf[..meta.len]);
                         while !data.is_empty() {
                             let buf = data.split_to(meta.stride.min(data.len()));
                             let mut response_buffer = Vec::new();
@@ -896,4 +925,22 @@ struct PollProgress {
     received_connection_packet: bool,
     /// Whether datagram handling was interrupted early by the work limiter for fairness
     keep_going: bool,
+}
+
+#[test]
+fn packet_buffers_reuse_only_released_storage() {
+    let mut pool = PacketBuffers::default();
+    let packet = [42; PacketBuffers::SLOT_SIZE];
+    let held: Vec<_> = (0..pool.slots.len())
+        .map(|_| pool.copy_packet(&packet).freeze())
+        .collect();
+    let first = held[0].as_ptr();
+    for _ in 0..pool.slots.len() {
+        assert_eq!(&pool.copy_packet(&[7; 64])[..], &[7; 64]);
+    }
+    assert!(held.iter().all(|b| b[..] == packet));
+    drop(held);
+    assert_eq!(pool.copy_packet(&packet).as_ptr(), first);
+    let large = [9; PacketBuffers::SLOT_SIZE + 1];
+    assert_eq!(pool.copy_packet(&large)[..], large);
 }
