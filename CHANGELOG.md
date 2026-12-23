@@ -1,5 +1,33 @@
 # Changelog
 
+## 0.7.2 - 2026-12-23
+
+### Fixes
+
+- Apply receive-window shrink debt as application data is read so QUIC flow
+  control does not over-credit streams after lowering their receive window.
+  ([#76])
+- Refuse already-queued incoming QUIC connections after their endpoint closes.
+  ([#77])
+- Escape multipart `Content-Disposition` name and filename parameters to prevent
+  malformed or injected fields. ([#74])
+- Strip proxy-only headers when a request resolves to a local transport instead
+  of an HTTP proxy. ([#75])
+- Send at most one HTTP/3 GREASE frame across pooled request handles. ([#69])
+
+### Performance
+
+- Reduce HTTP/3 header and QPACK allocations, and bound reusable QUIC and SOCKS
+  buffers. ([#69])
+
+### Maintenance and dependencies
+
+- Publish the changed protocol and adapter crates as `htrio-quinn-proto`
+  `0.11.29`, `htrio-quinn` `0.11.22`, `htrio-h3` `0.0.13`,
+  `htrio-h3-datagram` `0.0.7`, `htrio-h3-quinn` `0.0.15`, and `htrio` `0.7.2`.
+- Refresh the BBR lab base images and GitHub Actions tooling. ([#60], [#71],
+  [#72])
+
 ## 0.7.1 - 2026-12-17
 
 - Skip truncated UDP control messages on Unix and Windows before reading
@@ -319,6 +347,13 @@
 [#59]: https://github.com/nowledge-co/htrio/pull/59
 [#61]: https://github.com/nowledge-co/htrio/pull/61
 [#66]: https://github.com/nowledge-co/htrio/pull/66
+[#69]: https://github.com/nowledge-co/htrio/pull/69
+[#71]: https://github.com/nowledge-co/htrio/pull/71
+[#72]: https://github.com/nowledge-co/htrio/pull/72
+[#74]: https://github.com/nowledge-co/htrio/pull/74
+[#75]: https://github.com/nowledge-co/htrio/pull/75
+[#76]: https://github.com/nowledge-co/htrio/pull/76
+[#77]: https://github.com/nowledge-co/htrio/pull/77
 
 ## 0.1.0 - 2026-11-11
 
