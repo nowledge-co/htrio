@@ -553,6 +553,27 @@ fn recv(io: SockRef<'_>, bufs: &mut [IoSliceMut<'_>], meta: &mut [RecvMeta]) -> 
     solarish,
     apple_slow
 ))]
+fn recv_single_inner<F>(mut recv: F) -> io::Result<usize>
+where
+    F: FnMut() -> io::Result<(usize, bool)>,
+{
+    loop {
+        match recv() {
+            Ok((_, true)) => continue,
+            Ok((len, false)) => return Ok(len),
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+            Err(error) => return Err(error),
+        }
+    }
+}
+
+#[cfg(any(
+    all(test, not(apple_fast)),
+    target_os = "openbsd",
+    target_os = "netbsd",
+    solarish,
+    apple_slow
+))]
 fn recv_single(
     io: SockRef<'_>,
     bufs: &mut [IoSliceMut<'_>],
@@ -563,25 +584,17 @@ fn recv_single(
     let mut name = unsafe { mem::zeroed::<libc::sockaddr_storage>() };
     let mut ctrl = cmsg::Aligned(MaybeUninit::<[u8; CMSG_LEN]>::uninit());
     let mut hdr = unsafe { mem::zeroed::<libc::msghdr>() };
-    let n = loop {
+    let n = recv_single_inner(|| {
         prepare_recv(&mut bufs[0], &mut name, &mut ctrl, &mut hdr);
         let n = unsafe { libc::recvmsg(io.as_raw_fd(), &mut hdr, 0) };
 
         if n >= 0 {
-            if hdr.msg_flags & libc::MSG_TRUNC != 0 {
-                continue;
-            }
-            break n;
+            return Ok((n as usize, hdr.msg_flags & libc::MSG_TRUNC != 0));
         }
 
-        let e = io::Error::last_os_error();
-        match e.kind() {
-            // Retry receiving
-            io::ErrorKind::Interrupted => continue,
-            _ => return Err(e),
-        }
-    };
-    meta[0] = decode_recv(&name, &hdr, n as usize);
+        Err(io::Error::last_os_error())
+    })?;
+    meta[0] = decode_recv(&name, &hdr, n);
     Ok(1)
 }
 
@@ -1111,6 +1124,22 @@ mod tests {
     };
 
     use super::*;
+
+    #[test]
+    fn recv_single_drains_scripted_truncation_before_returning() {
+        let mut receives = [(16, true), (2, false)].into_iter();
+        let mut calls = 0;
+
+        let received = recv_single_inner(|| {
+            calls += 1;
+            Ok(receives.next().expect("receive script exhausted"))
+        })
+        .unwrap();
+
+        assert_eq!(received, 2);
+        assert_eq!(calls, 2);
+        assert!(receives.next().is_none());
+    }
 
     #[test]
     fn recv_single_after_truncation_returns_would_block_instead_of_spin() {
