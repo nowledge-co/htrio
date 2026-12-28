@@ -32,6 +32,9 @@ and Sean McArthur's copyright are included unchanged.
   Windows named pipes so proxy credentials and custom headers cannot reach
   local transports, adapting reqwest
   [`963798d8`](https://github.com/seanmonstar/reqwest/commit/963798d8293fd3036017d015bdb264c868070a7a).
+- Honor `NoProxy` exclusions returned by custom proxy callbacks, adapting
+  reqwest
+  [`34ad1642`](https://github.com/seanmonstar/reqwest/commit/34ad16428684b58b4f58adfb7e04571cd24cd0f4).
 - Implement SOCKS5 UDP ASSOCIATE with custom DNS routing, authenticated proxy
   configuration, and proxy-scoped connection pools.
 - Classify retries using typed protocol errors: HTTP/3 REQUEST_REJECTED and
