@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.7.3 - 2026-12-28
+
+- Honor `NoProxy` exclusions for custom proxies on HTTP and HTTPS requests.
+  ([#83])
+
 ## 0.7.2 - 2026-12-23
 
 ### Fixes
@@ -354,6 +359,7 @@
 [#75]: https://github.com/nowledge-co/htrio/pull/75
 [#76]: https://github.com/nowledge-co/htrio/pull/76
 [#77]: https://github.com/nowledge-co/htrio/pull/77
+[#83]: https://github.com/nowledge-co/htrio/pull/83
 
 ## 0.1.0 - 2026-11-11
 
