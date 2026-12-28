@@ -1103,7 +1103,12 @@ mod gro {
 
 #[cfg(all(test, not(apple_fast)))]
 mod tests {
-    use std::{net::UdpSocket, sync::mpsc, thread, time::Duration};
+    use std::{
+        net::UdpSocket,
+        sync::mpsc,
+        thread,
+        time::{Duration, Instant},
+    };
 
     use super::*;
 
@@ -1149,15 +1154,23 @@ mod tests {
 
         let mut buffer = [0; 8];
         let mut meta = [RecvMeta::default()];
-        assert_eq!(
-            recv_single(
+        let deadline = Instant::now() + Duration::from_secs(1);
+        let received = loop {
+            match recv_single(
                 SockRef::from(&receiver),
                 &mut [IoSliceMut::new(&mut buffer)],
                 &mut meta,
-            )
-            .unwrap(),
-            1
-        );
+            ) {
+                Ok(received) => break received,
+                Err(error)
+                    if error.kind() == io::ErrorKind::WouldBlock && Instant::now() < deadline =>
+                {
+                    thread::sleep(Duration::from_millis(1));
+                }
+                Err(error) => panic!("failed to receive complete datagram: {error}"),
+            }
+        };
+        assert_eq!(received, 1);
         assert_eq!(&buffer[..meta[0].len], b"ok");
         assert_eq!(meta[0].addr, sender.local_addr().unwrap());
     }
